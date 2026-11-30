@@ -10,7 +10,10 @@ WHISPER_COMPUTE_TYPE = "float16"
 
 # Ollama local
 OLLAMA_URL = "http://localhost:11434/api/chat"
-OLLAMA_MODEL = "qwen3.5:14b"  # o qwen2.5:14b / qwen3-coder:30b
+OLLAMA_MODEL = "gemma3:27b"
+# Large context window for long transcripts; low temperature for deterministic clip selection
+OLLAMA_NUM_CTX = 16384
+OLLAMA_TEMPERATURE = 0.2
 
 # Renderizado vertical (9:16) y Split-Screen
 OUT_WIDTH = 1080

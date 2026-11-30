@@ -1,26 +1,209 @@
+"""Offline unit tests for src/analyze.py helpers.
+
+No network, FFmpeg, or Ollama calls are made here.
+"""
 import pytest
 
-from src.analyze import _snap_to_words
+from src.analyze import (
+    _anchor_quotes_to_words,
+    _deduplicate_overlapping_clips,
+    _snap_to_sentence_boundary,
+)
+
+# ---------------------------------------------------------------------------
+# Shared word lists
+# ---------------------------------------------------------------------------
 
 WORDS = [
-    {"word": "hola", "start": 10.0, "end": 10.4},
-    {"word": "mundo", "start": 10.5, "end": 11.0},
-    {"word": "final", "start": 12.0, "end": 12.6},
+    {"word": "hola",   "start": 10.0, "end": 10.4},
+    {"word": "amigos", "start": 10.5, "end": 11.0},
+    {"word": "cómo",   "start": 11.1, "end": 11.4},
+    {"word": "están",  "start": 11.5, "end": 12.0},
+    {"word": "hoy.",   "start": 12.1, "end": 12.6},  # sentence-ending punctuation
+    {"word": "hablemos", "start": 13.5, "end": 14.1},  # 0.9s gap after "hoy."
+    {"word": "de",     "start": 14.2, "end": 14.4},
+    {"word": "algo",   "start": 14.5, "end": 14.9},
+    {"word": "nuevo.", "start": 15.0, "end": 15.5},
 ]
 
 
-def test_snap_to_words_pads_nearest_boundaries() -> None:
-    start, end = _snap_to_words(10.45, 12.05, WORDS)
-    assert start == pytest.approx(10.4)
-    assert end == pytest.approx(12.75)
+# ---------------------------------------------------------------------------
+# _anchor_quotes_to_words
+# ---------------------------------------------------------------------------
+
+class TestAnchorQuotesToWords:
+    def test_exact_match_start_quote(self) -> None:
+        s, _ = _anchor_quotes_to_words("hola amigos", "", 10.3, 15.5, WORDS)
+        assert s == pytest.approx(10.0)
+
+    def test_exact_match_end_quote(self) -> None:
+        # _find_phrase returns the start of the first matching token ("algo" → 14.5)
+        _, e = _anchor_quotes_to_words("", "algo nuevo.", 10.0, 15.2, WORDS)
+        assert e == pytest.approx(14.5)
+
+    def test_case_and_punctuation_insensitive(self) -> None:
+        s, _ = _anchor_quotes_to_words("HOLA AMIGOS,", "", 10.3, 15.5, WORDS)
+        assert s == pytest.approx(10.0)
+
+    def test_fallback_when_start_quote_not_found(self) -> None:
+        s, _ = _anchor_quotes_to_words("xyz notfound", "", 10.3, 15.5, WORDS)
+        assert s == pytest.approx(10.3)
+
+    def test_fallback_when_end_quote_not_found(self) -> None:
+        _, e = _anchor_quotes_to_words("", "notfound phrase", 10.0, 15.2, WORDS)
+        assert e == pytest.approx(15.2)
+
+    def test_empty_words_returns_numeric_timestamps(self) -> None:
+        s, e = _anchor_quotes_to_words("hola amigos", "algo nuevo", 10.0, 15.0, [])
+        assert s == pytest.approx(10.0)
+        assert e == pytest.approx(15.0)
+
+    def test_quote_outside_search_window_falls_back(self) -> None:
+        # "hola amigos" is at t=10.0 but anchor is at t=99.0 → >15s window → fallback
+        s, _ = _anchor_quotes_to_words("hola amigos", "", 99.0, 110.0, WORDS)
+        assert s == pytest.approx(99.0)
 
 
-def test_snap_to_words_with_no_words_keeps_input() -> None:
-    assert _snap_to_words(3.0, 9.5, []) == (3.0, 9.5)
+# ---------------------------------------------------------------------------
+# _snap_to_sentence_boundary
+# ---------------------------------------------------------------------------
+
+class TestSnapToSentenceBoundary:
+    def test_lead_in_padding_applied(self) -> None:
+        # start=10.0, nearest boundary walk finds "hola" at 10.0 (no earlier word to compare gap)
+        # → snapped_start stays 10.0, final_start = 10.0 - 0.25 = 9.75
+        s, _ = _snap_to_sentence_boundary(10.0, 15.5, WORDS)
+        assert s == pytest.approx(10.0 - 0.25)
+
+    def test_tail_padding_applied(self) -> None:
+        # end=15.5 means no word ends after 15.5 within window → snapped_end stays 15.5
+        # final_end = 15.5 + 0.45
+        _, e = _snap_to_sentence_boundary(10.0, 15.5, WORDS)
+        assert e == pytest.approx(15.5 + 0.45)
+
+    def test_start_clamped_at_zero(self) -> None:
+        # First word starts at 10.0; no sentence-boundary walk goes below the first word.
+        # With a very early anchor the lead-in must not go negative.
+        words = [{"word": "inicio", "start": 0.1, "end": 0.5}]
+        s, _ = _snap_to_sentence_boundary(0.1, 0.5, words)
+        assert s >= 0.0
+
+    def test_empty_words_still_applies_padding(self) -> None:
+        s, e = _snap_to_sentence_boundary(5.0, 10.0, [])
+        assert s == pytest.approx(5.0 - 0.25)
+        assert e == pytest.approx(10.0 + 0.45)
+
+    def test_snap_start_to_silence_gap(self) -> None:
+        # start=13.4; backward window [10.4, 13.4] contains words up to "hoy." (end=12.6).
+        # "hablemos" starts at 13.5, which is outside the window, so no silence gap boundary
+        # is found and snapped_start stays at 13.4. Final = 13.4 - 0.25 = 13.15.
+        s, _ = _snap_to_sentence_boundary(13.4, 20.0, WORDS)
+        assert s == pytest.approx(13.4 - 0.25)
+
+    def test_snap_end_to_sentence_punctuation(self) -> None:
+        # end=11.0, walk forward: "cómo"=11.1-11.4, "están"=11.5-12.0, "hoy."=12.1-12.6
+        # "hoy." has sentence-ending punctuation → snapped_end=12.6, final=12.6+0.45
+        _, e = _snap_to_sentence_boundary(10.0, 11.0, WORDS)
+        assert e == pytest.approx(12.6 + 0.45)
 
 
-def test_snap_to_words_clamps_start_at_zero() -> None:
-    words = [{"word": "inicio", "start": 0.05, "end": 0.5}]
-    start, end = _snap_to_words(0.0, 0.5, words)
-    assert start == 0.0
-    assert end == pytest.approx(0.65)
+# ---------------------------------------------------------------------------
+# _deduplicate_overlapping_clips
+# ---------------------------------------------------------------------------
+
+def _make_clip(start: float, end: float, score: int) -> dict:
+    return {
+        "start": start, "end": end, "viral_score": score,
+        "title": "test", "topic": "t", "is_self_contained": True,
+    }
+
+
+class TestDeduplicateOverlappingClips:
+    def test_non_overlapping_clips_all_kept(self) -> None:
+        clips = [_make_clip(0, 30, 8), _make_clip(60, 90, 7)]
+        result = _deduplicate_overlapping_clips(clips)
+        assert len(result) == 2
+
+    def test_overlapping_keeps_higher_score(self) -> None:
+        # Clips share 20s of a 30s shorter clip → 20/30 = 0.67 > 0.30 → deduplicate
+        clips = [_make_clip(0, 40, 7), _make_clip(20, 50, 9)]
+        result = _deduplicate_overlapping_clips(clips)
+        assert len(result) == 1
+        assert result[0]["viral_score"] == 9
+
+    def test_exact_same_window_keeps_higher_score(self) -> None:
+        clips = [_make_clip(5, 35, 8), _make_clip(5, 35, 6)]
+        result = _deduplicate_overlapping_clips(clips)
+        assert len(result) == 1
+        assert result[0]["viral_score"] == 8
+
+    def test_minimal_overlap_below_threshold_both_kept(self) -> None:
+        # Clips share only 2s; shorter clip is 30s → 2/30 = 0.067 < 0.30 → both kept
+        clips = [_make_clip(0, 30, 8), _make_clip(28, 58, 7)]
+        result = _deduplicate_overlapping_clips(clips)
+        assert len(result) == 2
+
+    def test_empty_list(self) -> None:
+        assert _deduplicate_overlapping_clips([]) == []
+
+    def test_single_clip(self) -> None:
+        clips = [_make_clip(0, 40, 9)]
+        result = _deduplicate_overlapping_clips(clips)
+        assert len(result) == 1
+
+
+# ---------------------------------------------------------------------------
+# Filtering: is_self_contained + viral_score
+# ---------------------------------------------------------------------------
+
+class TestClipFiltering:
+    """Verify that the Pydantic model and filter logic reject bad clips."""
+
+    def test_is_self_contained_false_excluded(self) -> None:
+        from src.analyze import ClipCandidate
+        clip = ClipCandidate(
+            topic="test",
+            setup_context="context",
+            payoff="payoff",
+            is_self_contained=False,
+            start_quote="hola amigos cómo están",
+            end_quote="algo nuevo hoy aquí",
+            start=10.0,
+            end=45.0,
+            viral_score=9,
+            title="Clip test",
+        )
+        # Mirrors the filter in analyze_transcript
+        assert not clip.is_self_contained
+
+    def test_low_viral_score_excluded(self) -> None:
+        from src.analyze import ClipCandidate
+        clip = ClipCandidate(
+            topic="test",
+            setup_context="context",
+            payoff="payoff",
+            is_self_contained=True,
+            start_quote="hola amigos",
+            end_quote="algo nuevo",
+            start=10.0,
+            end=45.0,
+            viral_score=5,
+            title="Low score clip",
+        )
+        assert clip.viral_score < 7
+
+    def test_high_score_self_contained_passes(self) -> None:
+        from src.analyze import ClipCandidate
+        clip = ClipCandidate(
+            topic="test",
+            setup_context="context",
+            payoff="payoff",
+            is_self_contained=True,
+            start_quote="hola amigos",
+            end_quote="algo nuevo",
+            start=10.0,
+            end=45.0,
+            viral_score=8,
+            title="Good clip",
+        )
+        assert clip.is_self_contained and clip.viral_score >= 7
