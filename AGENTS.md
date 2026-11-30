@@ -21,6 +21,7 @@ Local-first automated vertical video generator (9:16 for TikTok/Shorts) built wi
 - **Run pipeline (auto layout):** `.\.venv\Scripts\python.exe -m src.pipeline "<YOUTUBE_URL>" --layout auto`
 - **Force LLM re-analysis:** `.\.venv\Scripts\python.exe -m src.pipeline "<YOUTUBE_URL>" --force-analyze`
 - **Quick syntax check:** `.\.venv\Scripts\python.exe -m py_compile src/*.py`
+- **Run tests:** `.\.venv\Scripts\pytest.exe`
 
 ## Rules & Constraints
 - **Language:** Code, identifiers, docstrings, comments, and commits in English; user-facing LLM prompts in `src/analyze.py` in Spanish.
