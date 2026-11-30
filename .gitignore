@@ -1,8 +1,28 @@
+# Entornos virtuales y caché de Python
 .venv/
+venv/
 __pycache__/
-*.pyc
+*.py[cod]
+*.egg-info/
+
+# Archivos multimedia y proyectos generados
 proyectos/
 assets/
-.env
 *.mp4
 *.m4a
+*.wav
+*.ass
+
+# Variables de entorno y secretos
+.env
+.env.*
+
+# Carpetas locales de agentes e IDEs (no subir configuración de máquina)
+.opencode/
+.antigravity/
+.gemini/
+.claude/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
