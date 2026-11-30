@@ -16,14 +16,10 @@ from src.vision import WebcamBox, detect_streamer_webcam
 
 
 def _fmt_ass_time(sec: float) -> str:
-    sec = max(0.0, sec)
-    h = int(sec // 3600)
-    m = int((sec % 3600) // 60)
-    s = int(sec % 60)
-    cs = int(round((sec - int(sec)) * 100))
-    if cs == 100:
-        s += 1
-        cs = 0
+    centis = int(round(max(0.0, sec) * 100))
+    h, rem = divmod(centis, 360_000)
+    m, rem = divmod(rem, 6_000)
+    s, cs = divmod(rem, 100)
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
