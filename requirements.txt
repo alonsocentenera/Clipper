@@ -1,0 +1,5 @@
+yt-dlp
+faster-whisper
+pydantic>=2.0
+opencv-python-headless
+numpy
