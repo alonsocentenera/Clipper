@@ -36,6 +36,13 @@ def main() -> None:
     parser.add_argument("--layout", choices=["auto", "split", "standard"], default=DEFAULT_LAYOUT)
     parser.add_argument("--force-analyze", action="store_true", help="Fuerza re-analizar con Ollama")
     parser.add_argument(
+        "-p",
+        "--prompt",
+        type=str,
+        default=None,
+        help="Instrucción o rango de tiempo para extraer un clip específico (ej. '0:00 al 0:13' o 'conversación de macarrones')",
+    )
+    parser.add_argument(
         "--only-render",
         action="store_true",
         help="Omite descarga, transcripción y análisis; carga clips.json y words.json existentes",
@@ -56,7 +63,12 @@ def main() -> None:
 
         print("3/4 Analizando mejores clips + picos de audio...")
         clips_path = analyze_transcript(
-            transcript_path, words_path, audio_path, project_dir, force=args.force_analyze
+            transcript_path,
+            words_path,
+            audio_path,
+            project_dir,
+            force=args.force_analyze or bool(args.prompt),
+            user_prompt=args.prompt,
         )
 
         clips = json.loads(clips_path.read_text(encoding="utf-8"))

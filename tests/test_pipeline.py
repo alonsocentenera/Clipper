@@ -145,3 +145,66 @@ class TestOnlyRenderFlag:
                 _pipeline.main()
 
         mock_render.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# main() --prompt / -p CLI argument parsing
+# ---------------------------------------------------------------------------
+
+class TestPromptFlag:
+    """Verify that --prompt / -p forces re-analysis and passes user_prompt."""
+
+    def _run_with_argv(self, tmp_path: Path, extra_args: list[str], source: str | None = None) -> MagicMock:
+        project_dir = tmp_path / "proyectos" / "test_proj"
+        project_dir.mkdir(parents=True)
+        fake_video = project_dir / "video.mp4"
+        fake_audio = project_dir / "audio.m4a"
+        transcript_path = project_dir / "transcript.json"
+        words_path = project_dir / "words.json"
+        clips_path = project_dir / "clips.json"
+
+        fake_video.write_bytes(b"fake")
+        fake_audio.write_bytes(b"fake")
+        transcript_path.write_text("[]", encoding="utf-8")
+        words_path.write_text(json.dumps(_SAMPLE_WORDS), encoding="utf-8")
+        clips_path.write_text(json.dumps(_SAMPLE_CLIPS), encoding="utf-8")
+
+        mock_analyze = MagicMock(return_value=clips_path)
+        src_arg = source or str(tmp_path / "video.mp4")
+        argv = ["src.pipeline", src_arg, *extra_args]
+
+        with (
+            patch.object(_pipeline, "download_media", return_value=(project_dir, fake_video, fake_audio)),
+            patch.object(_pipeline, "transcribe_audio", return_value=(transcript_path, words_path)),
+            patch.object(_pipeline, "analyze_transcript", mock_analyze),
+            patch.object(_pipeline, "render_clip", MagicMock()),
+            patch("sys.argv", argv),
+        ):
+            _pipeline.main()
+
+        return mock_analyze
+
+    def test_long_prompt_flag_forces_analyze_and_passes_prompt(self, tmp_path: Path) -> None:
+        mock_analyze = self._run_with_argv(tmp_path, ["--prompt", "0:00 al 0:13"])
+        mock_analyze.assert_called_once()
+        _, kwargs = mock_analyze.call_args
+        assert kwargs["force"] is True
+        assert kwargs["user_prompt"] == "0:00 al 0:13"
+
+    def test_short_prompt_flag_with_youtube_url(self, tmp_path: Path) -> None:
+        mock_analyze = self._run_with_argv(
+            tmp_path,
+            ["-p", "conversación de macarrones"],
+            source="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        )
+        mock_analyze.assert_called_once()
+        _, kwargs = mock_analyze.call_args
+        assert kwargs["force"] is True
+        assert kwargs["user_prompt"] == "conversación de macarrones"
+
+    def test_without_prompt_uses_defaults(self, tmp_path: Path) -> None:
+        mock_analyze = self._run_with_argv(tmp_path, [])
+        mock_analyze.assert_called_once()
+        _, kwargs = mock_analyze.call_args
+        assert kwargs["force"] is False
+        assert kwargs["user_prompt"] is None

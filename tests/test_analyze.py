@@ -13,7 +13,9 @@ import pytest
 from src.analyze import (
     _anchor_quotes_to_words,
     _deduplicate_overlapping_clips,
+    _parse_explicit_time_range,
     _snap_to_sentence_boundary,
+    analyze_transcript,
 )
 
 # ---------------------------------------------------------------------------
@@ -313,3 +315,121 @@ class TestOllamaRetry:
                 __import__("src.analyze", fromlist=["analyze_transcript"]).analyze_transcript(
                     transcript_path, words_path, audio_path, project_dir, force=True
                 )
+
+
+# ---------------------------------------------------------------------------
+# _parse_explicit_time_range
+# ---------------------------------------------------------------------------
+
+class TestParseExplicitTimeRange:
+    def test_spanish_mm_ss(self) -> None:
+        assert _parse_explicit_time_range("0:00 al 0:13") == (0.0, 13.0)
+        assert _parse_explicit_time_range("del 0:00 al 0:13") == (0.0, 13.0)
+        assert _parse_explicit_time_range("desde el 0:15 hasta el 1:05") == (15.0, 65.0)
+
+    def test_english_mm_ss(self) -> None:
+        assert _parse_explicit_time_range("from 1:20 to 2:05") == (80.0, 125.0)
+
+    def test_hh_mm_ss_with_dash(self) -> None:
+        assert _parse_explicit_time_range("00:01:10 - 00:01:45") == (70.0, 105.0)
+
+    def test_topic_prompt_returns_none(self) -> None:
+        assert _parse_explicit_time_range("conversación de macarrones") is None
+        assert _parse_explicit_time_range("sácame un clip de toda la conversación de macarrones") is None
+
+    def test_word_and_timestamp_prompt_returns_none(self) -> None:
+        assert _parse_explicit_time_range(
+            "desde la palabra X del segundo 4 hasta la palabra Y del segundo 90"
+        ) is None
+
+    def test_inverted_or_invalid_range_returns_none(self) -> None:
+        assert _parse_explicit_time_range("2:00 al 1:00") is None
+        assert _parse_explicit_time_range("0:75 al 1:00") is None
+
+
+# ---------------------------------------------------------------------------
+# Guided prompt mode in analyze_transcript
+# ---------------------------------------------------------------------------
+
+class TestGuidedPromptAnalysis:
+    def _build_project(self, tmp_path: Path, words: list[dict] | None = None) -> tuple[Path, Path, Path, Path]:
+        segments = [{"start": 0.0, "end": 50.0, "text": "hola amigos cómo están hoy algo nuevo"}]
+        transcript_path = tmp_path / "transcript.json"
+        words_path = tmp_path / "words.json"
+        transcript_path.write_text(json.dumps(segments), encoding="utf-8")
+        words_path.write_text(json.dumps(words if words is not None else []), encoding="utf-8")
+        audio_path = tmp_path / "audio.m4a"
+        audio_path.write_bytes(b"")
+        return tmp_path, transcript_path, words_path, audio_path
+
+    def test_explicit_time_range_bypasses_ollama_exact_fallback(self, tmp_path: Path) -> None:
+        project_dir, transcript_path, words_path, audio_path = self._build_project(tmp_path, words=[])
+        (project_dir / "clips.json").write_text("[]", encoding="utf-8")
+
+        with patch("src.analyze.urllib.request.urlopen") as mock_urlopen:
+            clips_path = analyze_transcript(
+                transcript_path, words_path, audio_path, project_dir, user_prompt="0:00 al 0:13"
+            )
+
+        mock_urlopen.assert_not_called()
+        clips = json.loads(clips_path.read_text(encoding="utf-8"))
+        assert len(clips) == 1
+        assert clips[0]["start"] == pytest.approx(0.0)
+        assert clips[0]["end"] == pytest.approx(13.0)
+
+    def test_explicit_time_range_snaps_when_words_present(self, tmp_path: Path) -> None:
+        project_dir, transcript_path, words_path, audio_path = self._build_project(tmp_path, words=WORDS)
+
+        with patch("src.analyze.urllib.request.urlopen") as mock_urlopen:
+            clips_path = analyze_transcript(
+                transcript_path, words_path, audio_path, project_dir, user_prompt="0:10 al 0:11"
+            )
+
+        mock_urlopen.assert_not_called()
+        clips = json.loads(clips_path.read_text(encoding="utf-8"))
+        assert len(clips) == 1
+        assert clips[0]["start"] == pytest.approx(9.75)
+        assert clips[0]["end"] == pytest.approx(13.05)
+
+    def test_topic_prompt_uses_guided_ollama_and_relaxes_viral_score(self, tmp_path: Path) -> None:
+        project_dir, transcript_path, words_path, audio_path = self._build_project(tmp_path, words=WORDS)
+        (project_dir / "clips.json").write_text("[]", encoding="utf-8")
+
+        low_viral_clip = {
+            "topic": "macarrones",
+            "setup_context": "hablando de comida",
+            "payoff": "receta final",
+            "is_self_contained": False,
+            "start_quote": "hola amigos",
+            "end_quote": "algo nuevo.",
+            "start": 10.0,
+            "end": 15.0,
+            "viral_score": 4,
+            "title": "Conversación de macarrones",
+        }
+        ollama_resp = json.dumps({"message": {"content": json.dumps({"clips": [low_viral_clip]})}}).encode()
+        captured_prompts: list[str] = []
+
+        def _capture_urlopen(req, timeout=None):
+            body = json.loads(req.data.decode("utf-8"))
+            captured_prompts.append(body["messages"][0]["content"])
+            return _fake_urlopen([ollama_resp])(req, timeout=timeout)
+
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch("src.analyze.urllib.request.urlopen", side_effect=_capture_urlopen),
+        ):
+            clips_path = analyze_transcript(
+                transcript_path,
+                words_path,
+                audio_path,
+                project_dir,
+                user_prompt="toda la conversación de macarrones",
+            )
+
+        assert len(captured_prompts) == 1
+        assert "toda la conversación de macarrones" in captured_prompts[0]
+        clips = json.loads(clips_path.read_text(encoding="utf-8"))
+        assert len(clips) == 1
+        assert clips[0]["viral_score"] == 4
+        assert clips[0]["topic"] == "macarrones"

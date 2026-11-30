@@ -107,6 +107,43 @@ def _anchor_quotes_to_words(
 
 _SENTENCE_END_PUNCT = frozenset(".?!")
 
+_TIME_RANGE_RE = re.compile(
+    r"^\s*(?:del?\s+|desde(?:\s+el)?\s+|from\s+)?"
+    r"(?P<start>(?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d+)?)"
+    r"\s*(?:al|a|hasta(?:\s+el)?|to|until|[-–—])\s*"
+    r"(?P<end>(?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d+)?)"
+    r"\s*$",
+    re.IGNORECASE,
+)
+
+
+def _parse_timestamp(token: str) -> float | None:
+    parts = token.split(":")
+    if len(parts) == 2:
+        minutes, seconds = int(parts[0]), float(parts[1])
+        if seconds >= 60:
+            return None
+        return minutes * 60 + seconds
+    if len(parts) == 3:
+        hours, minutes, seconds = int(parts[0]), int(parts[1]), float(parts[2])
+        if minutes >= 60 or seconds >= 60:
+            return None
+        return hours * 3600 + minutes * 60 + seconds
+    return None
+
+
+def _parse_explicit_time_range(user_prompt: str) -> tuple[float, float] | None:
+    if not user_prompt:
+        return None
+    match = _TIME_RANGE_RE.match(user_prompt)
+    if not match:
+        return None
+    start_sec = _parse_timestamp(match.group("start"))
+    end_sec = _parse_timestamp(match.group("end"))
+    if start_sec is None or end_sec is None or start_sec >= end_sec:
+        return None
+    return start_sec, end_sec
+
 
 def _snap_to_sentence_boundary(
     start: float,
@@ -181,14 +218,42 @@ def analyze_transcript(
     audio_path: Path,
     project_dir: Path,
     force: bool = False,
+    user_prompt: str | None = None,
 ) -> Path:
-    """Run LLM clip selection on a transcript and write clips.json."""
+    """Run LLM clip selection (or direct time-range extraction) and write clips.json."""
     clips_path = project_dir / "clips.json"
-    if clips_path.exists() and not force:
+    if clips_path.exists() and not force and not user_prompt:
         return clips_path
 
-    segments = json.loads(transcript_path.read_text(encoding="utf-8"))
     words = json.loads(words_path.read_text(encoding="utf-8"))
+
+    if user_prompt:
+        explicit_range = _parse_explicit_time_range(user_prompt)
+        if explicit_range is not None:
+            start_sec, end_sec = explicit_range
+            if words:
+                s, e = _snap_to_sentence_boundary(start_sec, end_sec, words)
+            else:
+                s, e = start_sec, end_sec
+            candidate = ClipCandidate(
+                topic=user_prompt.strip(),
+                setup_context="Requested explicit time range",
+                payoff="Requested explicit time range",
+                is_self_contained=True,
+                start_quote="",
+                end_quote="",
+                start=round(s, 2),
+                end=round(e, 2),
+                viral_score=10,
+                title=user_prompt.strip()[:60],
+            )
+            clips_path.write_text(
+                json.dumps([candidate.model_dump()], ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            return clips_path
+
+    segments = json.loads(transcript_path.read_text(encoding="utf-8"))
     total_sec = segments[-1]["end"] if segments else 0.0
 
     if total_sec < 720:
@@ -207,20 +272,38 @@ def analyze_transcript(
         lines.append(f"[{seg['start']:.1f}-{seg['end']:.1f}]{tag} {seg['text']}")
     compact_text = "\n".join(lines)
 
-    prompt = (
-        f"Eres un editor experto de TikTok y YouTube Shorts. Analiza esta transcripción y selecciona "
-        f"exactamente {target_clips + 2} clips virales de entre 30 y 55 segundos cada uno.\n\n"
-        f"REGLAS ESTRICTAS:\n"
-        f"- Nunca selecciones groserías, gritos o risas aisladas sin el contexto completo que las provoca.\n"
-        f"- La etiqueta [Energía alta en voz/risas] indica el CLÍMAX o REMATE del momento, no el inicio. "
-        f"El campo 'start' debe retroceder 10-25 segundos antes para incluir la pregunta, premisa o contexto.\n"
-        f"- Cada clip DEBE tener un inicio claro (setup) y un final claro (payoff) y ser comprensible "
-        f"por sí solo, sin haber visto el resto del video. Si no cumple esto, pon is_self_contained=false.\n"
-        f"- Rellena topic, setup_context y payoff ANTES de elegir start y end.\n"
-        f"- start_quote: primeras 4-6 palabras exactas de la transcripción donde empieza el setup.\n"
-        f"- end_quote: últimas 4-6 palabras exactas de la transcripción donde termina el payoff.\n\n"
-        f"TRANSCRIPCIÓN:\n{compact_text}"
-    )
+    if user_prompt:
+        prompt = (
+            f"Eres un editor experto de vídeo. Analiza esta transcripción y extrae ÚNICAMENTE "
+            f"el clip o los clips que cumplan exactamente con la siguiente petición del usuario:\n"
+            f"PETICIÓN DEL USUARIO: \"{user_prompt}\"\n\n"
+            f"REGLAS ESTRICTAS:\n"
+            f"- Ignora cualquier otro momento del vídeo que no corresponda a la petición del usuario.\n"
+            f"- Si la petición menciona un tema o conversación (ej. 'toda la conversación de macarrones'), "
+            f"incluye el intercambio completo desde que empieza el tema hasta que termina.\n"
+            f"- Si la petición indica palabras o marcas de tiempo (ej. 'desde la palabra X del segundo 4 "
+            f"hasta la palabra Y del segundo 90'), respeta exactamente esos límites.\n"
+            f"- Rellena topic, setup_context y payoff con la descripción del fragmento encontrado.\n"
+            f"- start_quote: primeras 4-6 palabras exactas de la transcripción donde empieza el clip.\n"
+            f"- end_quote: últimas 4-6 palabras exactas de la transcripción donde termina el clip.\n"
+            f"- Pon is_self_contained=true si el fragmento responde a la petición.\n\n"
+            f"TRANSCRIPCIÓN:\n{compact_text}"
+        )
+    else:
+        prompt = (
+            f"Eres un editor experto de TikTok y YouTube Shorts. Analiza esta transcripción y selecciona "
+            f"exactamente {target_clips + 2} clips virales de entre 30 y 55 segundos cada uno.\n\n"
+            f"REGLAS ESTRICTAS:\n"
+            f"- Nunca selecciones groserías, gritos o risas aisladas sin el contexto completo que las provoca.\n"
+            f"- La etiqueta [Energía alta en voz/risas] indica el CLÍMAX o REMATE del momento, no el inicio. "
+            f"El campo 'start' debe retroceder 10-25 segundos antes para incluir la pregunta, premisa o contexto.\n"
+            f"- Cada clip DEBE tener un inicio claro (setup) y un final claro (payoff) y ser comprensible "
+            f"por sí solo, sin haber visto el resto del video. Si no cumple esto, pon is_self_contained=false.\n"
+            f"- Rellena topic, setup_context y payoff ANTES de elegir start y end.\n"
+            f"- start_quote: primeras 4-6 palabras exactas de la transcripción donde empieza el setup.\n"
+            f"- end_quote: últimas 4-6 palabras exactas de la transcripción donde termina el payoff.\n\n"
+            f"TRANSCRIPCIÓN:\n{compact_text}"
+        )
 
     payload = {
         "model": OLLAMA_MODEL,
@@ -251,12 +334,16 @@ def analyze_transcript(
             last_exc = exc
     if parsed is None:
         raise ValueError(f"Ollama returned invalid JSON after {_MAX_ATTEMPTS} attempts") from last_exc
-    valid_clips = [
-        c for c in parsed.clips
-        if c.is_self_contained and c.viral_score >= 7 and (c.end - c.start) >= 15
-    ]
-    valid_clips.sort(key=lambda c: c.viral_score, reverse=True)
-    valid_clips = valid_clips[:target_clips]
+    if user_prompt:
+        valid_clips = [c for c in parsed.clips if c.start < c.end]
+        valid_clips.sort(key=lambda c: c.viral_score, reverse=True)
+    else:
+        valid_clips = [
+            c for c in parsed.clips
+            if c.is_self_contained and c.viral_score >= 7 and (c.end - c.start) >= 15
+        ]
+        valid_clips.sort(key=lambda c: c.viral_score, reverse=True)
+        valid_clips = valid_clips[:target_clips]
 
     final_clips = []
     for c in valid_clips:

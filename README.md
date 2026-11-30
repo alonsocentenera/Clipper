@@ -122,6 +122,7 @@ python -m src.pipeline /path/to/video.mp4
 |---|---|---|---|
 | `source` | URL or file path | _(required)_ | YouTube URL or local `.mp4` file |
 | `--layout` | `auto` `split` `standard` | `auto` | Vertical composition mode |
+| `-p`, `--prompt` | text | `None` | Extract a specific clip by topic, word/timestamp anchor, or explicit time range (automatically forces re-analysis) |
 | `--force-analyze` | — | off | Re-run Ollama even if `clips.json` already exists |
 | `--only-render` | — | off | Skip download, transcription, and analysis; reuse existing `clips.json` and `words.json` |
 
@@ -206,6 +207,28 @@ python -m src.pipeline /home/user/videos/stream.mp4 --layout standard
 **Windows:**
 ```powershell
 .\.venv\Scripts\python.exe -m src.pipeline "C:\Videos\stream.mp4" --layout standard
+```
+
+### Extract a specific clip (`--prompt` / `-p`)
+
+Supports explicit time ranges (bypassing Ollama) as well as topic or word/timestamp instructions:
+
+**Linux:**
+```bash
+# Direct time range (bypasses Ollama)
+python -m src.pipeline "https://youtu.be/dQw4w9WgXcQ" --prompt "0:00 al 0:13"
+
+# Topic-guided extraction on a local file
+python -m src.pipeline /home/user/videos/stream.mp4 -p "toda la conversación de macarrones"
+
+# Word and timestamp anchor
+python -m src.pipeline "https://youtu.be/dQw4w9WgXcQ" -p "desde la palabra X del segundo 4 hasta la palabra Y del segundo 90"
+```
+
+**Windows:**
+```powershell
+.\.venv\Scripts\python.exe -m src.pipeline "https://youtu.be/dQw4w9WgXcQ" --prompt "0:00 al 0:13"
+.\.venv\Scripts\python.exe -m src.pipeline "C:\Videos\stream.mp4" -p "toda la conversación de macarrones"
 ```
 
 ---
