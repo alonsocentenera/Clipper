@@ -2,6 +2,12 @@
 
 No network, FFmpeg, or Ollama calls are made here.
 """
+import json
+import textwrap
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
 import pytest
 
 from src.analyze import (
@@ -207,3 +213,103 @@ class TestClipFiltering:
             title="Good clip",
         )
         assert clip.is_self_contained and clip.viral_score >= 7
+
+
+
+# ---------------------------------------------------------------------------
+# Ollama retry resilience
+# ---------------------------------------------------------------------------
+
+def _make_valid_ollama_response() -> dict:
+    """Build a minimal valid Ollama API response payload."""
+    clip = {
+        "topic": "demo",
+        "setup_context": "intro",
+        "payoff": "reveal",
+        "is_self_contained": True,
+        "start_quote": "hola amigos cómo están",
+        "end_quote": "algo nuevo hoy aquí",
+        "start": 10.0,
+        "end": 45.0,
+        "viral_score": 8,
+        "title": "Great clip",
+    }
+    body = json.dumps({"clips": [clip]})
+    return {"message": {"content": body}}
+
+
+def _fake_urlopen(responses: list[bytes]):
+    """Return a side_effect callable that yields mock HTTP responses in order."""
+    call_count = {"n": 0}
+
+    class _FakeResp:
+        def __init__(self, data: bytes):
+            self._data = data
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+    def _side_effect(req, timeout=None):
+        resp_bytes = responses[call_count["n"]]
+        call_count["n"] += 1
+        return _FakeResp(resp_bytes)
+
+    return _side_effect
+
+
+class TestOllamaRetry:
+    """Verify that analyze_transcript retries on bad JSON and succeeds on second attempt."""
+
+    def _build_project(self, tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+        segments = [{"start": 0.0, "end": 50.0, "text": "hola amigos cómo están hoy algo nuevo"}]
+        words = [
+            {"word": "hola", "start": 0.0, "end": 0.4},
+            {"word": "amigos", "start": 0.5, "end": 1.0},
+        ]
+        transcript_path = tmp_path / "transcript.json"
+        words_path = tmp_path / "words.json"
+        transcript_path.write_text(json.dumps(segments), encoding="utf-8")
+        words_path.write_text(json.dumps(words), encoding="utf-8")
+        audio_path = tmp_path / "audio.m4a"
+        audio_path.write_bytes(b"")
+        return tmp_path, transcript_path, words_path, audio_path
+
+    def test_recovers_on_second_attempt_after_invalid_json(self, tmp_path: Path) -> None:
+        project_dir, transcript_path, words_path, audio_path = self._build_project(tmp_path)
+
+        bad_response = json.dumps({"message": {"content": "not-valid-json{{{"}}).encode()
+        good_response = json.dumps(_make_valid_ollama_response()).encode()
+
+        fake_peaks: set[int] = set()
+
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=fake_peaks),
+            patch("src.analyze.urllib.request.urlopen",
+                  side_effect=_fake_urlopen([bad_response, good_response])),
+        ):
+            clips_path = __import__("src.analyze", fromlist=["analyze_transcript"]).analyze_transcript(
+                transcript_path, words_path, audio_path, project_dir, force=True
+            )
+
+        assert clips_path.exists()
+
+    def test_raises_after_all_attempts_fail(self, tmp_path: Path) -> None:
+        project_dir, transcript_path, words_path, audio_path = self._build_project(tmp_path)
+
+        bad_response = json.dumps({"message": {"content": "{{{bad"}}).encode()
+
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch("src.analyze.urllib.request.urlopen",
+                  side_effect=_fake_urlopen([bad_response, bad_response])),
+        ):
+            with pytest.raises(ValueError, match="invalid JSON"):
+                __import__("src.analyze", fromlist=["analyze_transcript"]).analyze_transcript(
+                    transcript_path, words_path, audio_path, project_dir, force=True
+                )

@@ -5,7 +5,7 @@ import urllib.request
 from pathlib import Path
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from src.config import OLLAMA_MODEL, OLLAMA_NUM_CTX, OLLAMA_TEMPERATURE, OLLAMA_URL
 
@@ -232,16 +232,25 @@ def analyze_transcript(
         "keep_alive": 0,
     }
 
-    req = urllib.request.Request(
-        OLLAMA_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=300) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-
-    parsed = ClipSelection.model_validate_json(data["message"]["content"])
+    _MAX_ATTEMPTS = 2
+    last_exc: Exception | None = None
+    parsed: ClipSelection | None = None
+    for _attempt in range(_MAX_ATTEMPTS):
+        req = urllib.request.Request(
+            OLLAMA_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            parsed = ClipSelection.model_validate_json(data["message"]["content"])
+            break
+        except (json.JSONDecodeError, ValidationError) as exc:
+            last_exc = exc
+    if parsed is None:
+        raise ValueError(f"Ollama returned invalid JSON after {_MAX_ATTEMPTS} attempts") from last_exc
     valid_clips = [
         c for c in parsed.clips
         if c.is_self_contained and c.viral_score >= 7 and (c.end - c.start) >= 15
