@@ -1,5 +1,7 @@
 yt-dlp
 faster-whisper
 pydantic>=2.0
-opencv-python-headless
+opencv-python<5
 numpy
+nvidia-cublas-cu12; sys_platform == "win32"
+nvidia-cudnn-cu12; sys_platform == "win32"

@@ -1,7 +1,28 @@
 import json
+import os
+import site
+import sys
 from pathlib import Path
 from faster_whisper import WhisperModel
 from src.config import WHISPER_COMPUTE_TYPE, WHISPER_DEVICE, WHISPER_MODEL
+
+
+def _register_windows_cuda_dlls() -> None:
+    """Register NVIDIA cuBLAS/cuDNN DLL folders so CTranslate2 can load them on Windows."""
+    if os.name != "nt" or not hasattr(os, "add_dll_directory"):
+        return
+
+    site_dirs = [*site.getsitepackages(), sys.prefix, site.getusersitepackages()]
+    for site_dir in site_dirs:
+        for package in ("cublas", "cudnn"):
+            bin_dir = Path(site_dir) / "nvidia" / package / "bin"
+            if not bin_dir.is_dir():
+                continue
+
+            os.add_dll_directory(str(bin_dir))
+            entries = [entry for entry in os.environ.get("PATH", "").split(os.pathsep) if entry]
+            if str(bin_dir) not in entries:
+                os.environ["PATH"] = os.pathsep.join([str(bin_dir), *entries])
 
 
 def transcribe_audio(audio_path: Path, project_dir: Path) -> tuple[Path, Path]:
@@ -11,6 +32,7 @@ def transcribe_audio(audio_path: Path, project_dir: Path) -> tuple[Path, Path]:
     if transcript_path.exists() and words_path.exists():
         return transcript_path, words_path
 
+    _register_windows_cuda_dlls()
     model = WhisperModel(
         WHISPER_MODEL,
         device=WHISPER_DEVICE,
