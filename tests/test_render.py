@@ -3,8 +3,29 @@ from pathlib import Path
 import pytest
 
 from src.config import OUT_HEIGHT, OUT_WIDTH, SPLIT_BOTTOM_HEIGHT, SPLIT_TOP_HEIGHT
-from src.render import _build_filter_complex, _escape_ass_path, _fmt_ass_time
+from src.render import (
+    MIN_SUBTITLE_DURATION,
+    _build_ass,
+    _build_filter_complex,
+    _escape_ass_path,
+    _fmt_ass_time,
+    _subtitle_path,
+)
 from src.vision import WebcamBox
+
+
+def _parse_ass_time(value: str) -> float:
+    hours, minutes, seconds = value.strip().split(":")
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
+def _read_dialogue_events(ass_path: Path) -> list[tuple[float, float]]:
+    events = []
+    for line in ass_path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("Dialogue:"):
+            _, start, end, _ = line.split(",", 3)
+            events.append((_parse_ass_time(start), _parse_ass_time(end)))
+    return events
 
 
 @pytest.mark.parametrize(
@@ -33,6 +54,65 @@ def test_escape_ass_path_converts_separators_and_escapes_drive_colon() -> None:
 def test_escape_ass_path_keeps_plain_path_intact() -> None:
     escaped = _escape_ass_path(Path("/tmp/subs/subs.ass"))
     assert escaped.endswith("/tmp/subs/subs.ass")
+
+
+def test_subtitle_path_lives_under_project_subtitles_dir(tmp_path: Path) -> None:
+    path = _subtitle_path(tmp_path, 3)
+
+    assert path == tmp_path / "subtitles" / "clip_03.ass"
+    assert path.parent != tmp_path / "clips"
+
+
+def test_build_ass_writes_inside_subtitles_not_clips(tmp_path: Path) -> None:
+    project_dir = tmp_path / "proyecto"
+    ass_path = _subtitle_path(project_dir, 2)
+
+    _build_ass([{"word": "hola", "start": 1.0, "end": 1.5}], 0.0, 5.0, ass_path)
+
+    assert ass_path.exists()
+    assert ass_path.parent == project_dir / "subtitles"
+    assert not (project_dir / "clips" / ass_path.name).exists()
+
+
+def test_build_ass_clamps_events_within_clip_bounds(tmp_path: Path) -> None:
+    words = [
+        {"word": "lead", "start": 4.6, "end": 5.4},
+        {"word": "mid", "start": 7.0, "end": 7.5},
+        {"word": "tail", "start": 9.6, "end": 10.4},
+    ]
+    ass_path = _subtitle_path(tmp_path, 1)
+
+    _build_ass(words, 5.0, 10.0, ass_path, titulo="Hook")
+
+    events = _read_dialogue_events(ass_path)
+    assert events
+    for start, end in events:
+        assert 0.0 <= start < end <= 10.0
+        assert end - start >= MIN_SUBTITLE_DURATION
+    assert (0.0, 0.4) in events
+    assert (4.6, 5.0) in events
+
+
+def test_build_ass_drops_short_events_and_residual_tail(tmp_path: Path) -> None:
+    words = [
+        {"word": "lead", "start": 10.0, "end": 10.4},
+        {"word": "tiny", "start": 10.5, "end": 10.6},
+        {"word": "tail", "start": 14.95, "end": 15.3},
+    ]
+    ass_path = _subtitle_path(tmp_path, 1)
+
+    _build_ass(words, 10.0, 15.0, ass_path)
+
+    assert _read_dialogue_events(ass_path) == [(0.0, 0.4)]
+
+
+def test_build_ass_keeps_event_exactly_at_min_duration(tmp_path: Path) -> None:
+    words = [{"word": "edge", "start": 3.0, "end": 3.15}]
+    ass_path = _subtitle_path(tmp_path, 1)
+
+    _build_ass(words, 0.0, 10.0, ass_path)
+
+    assert _read_dialogue_events(ass_path) == [(3.0, 3.15)]
 
 
 def test_build_filter_complex_blurred_background(tmp_path: Path) -> None:

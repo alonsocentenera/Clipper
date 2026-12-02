@@ -5,7 +5,7 @@ from pathlib import Path
 from src.analyze import analyze_transcript
 from src.config import DEFAULT_LAYOUT
 from src.download import download_media
-from src.render import render_clip
+from src.render import _subtitle_path, render_clip
 from src.transcribe import transcribe_audio
 
 
@@ -79,7 +79,7 @@ def main() -> None:
 
     print(f"4/4 Renderizando {len(clips)} clips (layout={args.layout})...")
     for idx, clip in enumerate(clips, start=1):
-        ass_path = clips_dir / f"clip_{idx:02d}.ass"
+        ass_path = _subtitle_path(project_dir, idx)
         out_path = clips_dir / f"clip_{idx:02d}.mp4"
         print(f"  -> Clip {idx}: [{clip['start']}s - {clip['end']}s] ({clip['viral_score']}/10) {clip.get('titulo', '')}")
         render_clip(

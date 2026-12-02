@@ -15,6 +15,17 @@ from src.config import (
 from src.vision import WebcamBox, detect_streamer_webcam
 
 
+MIN_SUBTITLE_DURATION = 0.15
+
+
+def _subtitle_path(project_dir: Path, clip_index: int) -> Path:
+    return project_dir / "subtitles" / f"clip_{clip_index:02d}.ass"
+
+
+def _meets_min_duration(start: float, end: float) -> bool:
+    return end - start >= MIN_SUBTITLE_DURATION - 1e-9
+
+
 def _fmt_ass_time(sec: float) -> str:
     centis = int(round(max(0.0, sec) * 100))
     h, rem = divmod(centis, 360_000)
@@ -31,6 +42,7 @@ def _build_ass(
     titulo: str = "",
     margin_v: int = 340,
 ) -> None:
+    clip_duration = max(0.0, end_sec - start_sec)
     clip_words = [w for w in words if w["end"] > start_sec and w["start"] < end_sec]
 
     header = f"""[Script Info]
@@ -48,7 +60,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events = []
     if titulo:
-        events.append(f"Dialogue: 1,0:00:00.00,0:00:03.20,HookTitle,,0,0,0,,{titulo.upper()}")
+        hook_end = min(3.2, clip_duration)
+        if _meets_min_duration(0.0, hook_end):
+            events.append(f"Dialogue: 1,0:00:00.00,{_fmt_ass_time(hook_end)},HookTitle,,0,0,0,,{titulo.upper()}")
 
     # Agrupamos de 3 en 3 palabras resaltando la palabra activa en amarillo eléctrico
     chunk_size = 3
@@ -56,7 +70,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         group = clip_words[i:i + chunk_size]
         for idx, active in enumerate(group):
             w_start = max(0.0, active["start"] - start_sec)
-            w_end = max(w_start + 0.05, active["end"] - start_sec)
+            w_end = min(clip_duration, active["end"] - start_sec)
+            if not _meets_min_duration(w_start, w_end):
+                continue
             parts = []
             for j, item in enumerate(group):
                 txt = item["word"].upper()
@@ -67,6 +83,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             line = " ".join(parts)
             events.append(f"Dialogue: 0,{_fmt_ass_time(w_start)},{_fmt_ass_time(w_end)},Default,,0,0,0,,{line}")
 
+    ass_path.parent.mkdir(parents=True, exist_ok=True)
     ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
 
 
