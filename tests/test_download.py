@@ -70,7 +70,7 @@ class TestLocalProjectId:
 # ---------------------------------------------------------------------------
 
 class TestLocalIngestion:
-    def test_copies_file_to_project_dir(self, tmp_path: Path) -> None:
+    def test_local_video_is_not_copied_into_project_dir(self, tmp_path: Path) -> None:
         src = tmp_path / "source.mp4"
         src.write_bytes(b"fake-video-data")
 
@@ -80,17 +80,18 @@ class TestLocalIngestion:
             patch("src.download.PROJECTS_DIR", projects_root),
             patch("src.download.subprocess.run") as mock_run,
         ):
-            # Simulate that audio.m4a does not exist so ffmpeg is called
             mock_run.return_value = MagicMock(returncode=0)
             project_dir, video_path, audio_path = download_media(str(src))
 
-        assert video_path.exists()
-        assert video_path.read_bytes() == b"fake-video-data"
+        assert video_path == src.resolve()
+        assert not (project_dir / "video.mp4").exists()
+        assert audio_path == project_dir / "audio.m4a"
         assert project_dir.parent == projects_root
 
-    def test_skips_copy_when_video_already_present(self, tmp_path: Path) -> None:
+    def test_relative_source_returns_resolved_original_path(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         src = tmp_path / "source.mp4"
         src.write_bytes(b"fake-video-data")
+        monkeypatch.chdir(tmp_path)
 
         projects_root = tmp_path / "proyectos"
 
@@ -99,20 +100,11 @@ class TestLocalIngestion:
             patch("src.download.subprocess.run") as mock_run,
         ):
             mock_run.return_value = MagicMock(returncode=0)
-            # First call: populates the project dir (copy2 runs for real here)
-            project_dir, video_path, _ = download_media(str(src))
+            _, video_path, _ = download_media("source.mp4")
 
-        # Second call: video already on disk — copy2 must NOT be called again
-        with (
-            patch("src.download.PROJECTS_DIR", projects_root),
-            patch("src.download.subprocess.run") as mock_run2,
-            patch("src.download.shutil.copy2") as mock_copy2,
-        ):
-            mock_run2.return_value = MagicMock(returncode=0)
-            download_media(str(src))
-            mock_copy2.assert_not_called()
+        assert video_path == src.resolve()
 
-    def test_ffmpeg_audio_extraction_called(self, tmp_path: Path) -> None:
+    def test_ffmpeg_reads_original_video_and_writes_project_audio(self, tmp_path: Path) -> None:
         src = tmp_path / "myclip.mp4"
         src.write_bytes(b"data")
 
@@ -123,27 +115,56 @@ class TestLocalIngestion:
             patch("src.download.subprocess.run") as mock_run,
         ):
             mock_run.return_value = MagicMock(returncode=0)
-            download_media(str(src))
+            project_dir, _, audio_path = download_media(str(src))
 
-        # subprocess.run must have been called with ffmpeg for audio extraction
-        calls = mock_run.call_args_list
-        assert any("ffmpeg" in str(c) for c in calls)
+        ffmpeg_calls = [c for c in mock_run.call_args_list if "ffmpeg" in str(c)]
+        assert len(ffmpeg_calls) == 1
+        cmd = ffmpeg_calls[0].args[0]
+        assert str(src.resolve()) in cmd
+        assert str(audio_path) in cmd
+        assert audio_path.parent == project_dir
 
-    def test_youtube_url_not_treated_as_local_file(self) -> None:
-        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    def test_skips_audio_extraction_when_audio_already_present(self, tmp_path: Path) -> None:
+        src = tmp_path / "source.mp4"
+        src.write_bytes(b"fake-video-data")
+
+        projects_root = tmp_path / "proyectos"
+        project_dir = projects_root / _local_project_id(src)
+        project_dir.mkdir(parents=True)
+        (project_dir / "audio.m4a").write_bytes(b"fake-audio")
+
         with (
+            patch("src.download.PROJECTS_DIR", projects_root),
             patch("src.download.subprocess.run") as mock_run,
-            patch("src.download.Path.is_file", return_value=False),
-            patch("src.download.Path.exists", return_value=True),
-            patch("src.download.Path.mkdir"),
+        ):
+            project_dir, video_path, audio_path = download_media(str(src))
+
+        mock_run.assert_not_called()
+        assert video_path == src.resolve()
+        assert audio_path == project_dir / "audio.m4a"
+
+
+# ---------------------------------------------------------------------------
+# download_media – YouTube URLs keep the project-local video.mp4 behaviour
+# ---------------------------------------------------------------------------
+
+class TestYouTubeDownload:
+    def test_youtube_url_downloads_into_project_dir(self, tmp_path: Path) -> None:
+        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+        projects_root = tmp_path / "proyectos"
+
+        with (
+            patch("src.download.PROJECTS_DIR", projects_root),
+            patch("src.download.subprocess.run") as mock_run,
         ):
             mock_run.return_value = MagicMock(returncode=0)
-            # Should not raise; yt-dlp branch taken (yt-dlp in cmd args)
-            try:
-                download_media(url)
-            except Exception:
-                pass  # network not available in test env; we just check no copy2 called
-            yt_calls = [c for c in mock_run.call_args_list if "yt-dlp" in str(c)]
-            # yt-dlp would be invoked when video doesn't exist; with exists=True patched it isn't
-            # The important assertion is that _local_project_id was NOT used
-            assert all("local_" not in str(c) for c in mock_run.call_args_list)
+            project_dir, video_path, audio_path = download_media(url)
+
+        assert project_dir == projects_root / "dQw4w9WgXcQ"
+        assert video_path == project_dir / "video.mp4"
+        assert audio_path == project_dir / "audio.m4a"
+
+        cmd_strings = [str(c) for c in mock_run.call_args_list]
+        assert any("yt-dlp" in c for c in cmd_strings)
+        assert any("ffmpeg" in c for c in cmd_strings)

@@ -83,10 +83,7 @@ class TestOnlyRenderFlag:
         (project_dir / "clips").mkdir()
         _write_artifacts(project_dir)
 
-        fake_video_path = project_dir / "video.mp4"
-        fake_video_path.write_bytes(b"fake")
-
-        mock_download = MagicMock(return_value=(project_dir, fake_video_path, project_dir / "audio.m4a"))
+        mock_download = MagicMock(return_value=(project_dir, src_video, project_dir / "audio.m4a"))
         mock_transcribe = MagicMock()
         mock_analyze = MagicMock()
         mock_render = MagicMock()
@@ -121,6 +118,10 @@ class TestOnlyRenderFlag:
         _, _, _, mock_render = self._run_main_only_render(tmp_path)
         assert mock_render.call_count == len(_SAMPLE_CLIPS)
 
+    def test_render_uses_video_path_returned_by_download(self, tmp_path: Path) -> None:
+        _, _, _, mock_render = self._run_main_only_render(tmp_path)
+        assert mock_render.call_args.kwargs["video_path"] == tmp_path / "myvideo.mp4"
+
     def test_missing_clips_json_raises_before_render(self, tmp_path: Path) -> None:
         src_video = tmp_path / "myvideo.mp4"
         src_video.write_bytes(b"fake")
@@ -129,15 +130,12 @@ class TestOnlyRenderFlag:
         project_dir.mkdir(parents=True)
         # Intentionally do NOT write clips.json
 
-        fake_video_path = project_dir / "video.mp4"
-        fake_video_path.write_bytes(b"fake")
-
         mock_render = MagicMock()
         argv = ["src.pipeline", str(src_video), "--only-render"]
 
         with (
             patch.object(_pipeline, "download_media",
-                         return_value=(project_dir, fake_video_path, project_dir / "audio.m4a")),
+                         return_value=(project_dir, src_video, project_dir / "audio.m4a")),
             patch.object(_pipeline, "render_clip", mock_render),
             patch("sys.argv", argv),
         ):

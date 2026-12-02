@@ -1,7 +1,6 @@
 from pathlib import Path
 import hashlib
 import re
-import shutil
 import subprocess
 from src.config import PROJECTS_DIR
 
@@ -25,15 +24,12 @@ def _local_project_id(file_path: Path) -> str:
 
 
 def _ingest_local(source: Path) -> tuple[Path, Path, Path]:
-    project_id = _local_project_id(source)
+    video_path = source.resolve()
+    project_id = _local_project_id(video_path)
     project_dir = PROJECTS_DIR / project_id
     project_dir.mkdir(parents=True, exist_ok=True)
 
-    video_path = project_dir / "video.mp4"
     audio_path = project_dir / "audio.m4a"
-
-    if not video_path.exists():
-        shutil.copy2(source, video_path)
 
     if not audio_path.exists():
         subprocess.run(
