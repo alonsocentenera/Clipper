@@ -17,6 +17,16 @@ _PAD_LEAD = 0.25
 _PAD_TAIL = 0.45
 _OVERLAP_THRESHOLD = 0.30
 
+# Long transcripts are split so each Ollama request stays within num_ctx.
+_CHUNK_TARGET_SEC = 840.0
+_CHUNK_TARGET_CHARS = 14_000
+_CHUNK_OVERLAP_SEC = 150.0
+_CHUNK_CUT_SEARCH_SEGMENTS = 10
+# Guided prompts must not yield multi-minute hallucinated clips.
+_SAFETY_MAX_CLIP_SEC = 120.0
+_BOUNDARY_EPS = 1.0
+_MAX_ATTEMPTS = 2
+
 
 class ClipCandidate(BaseModel):
     topic: str = Field(description="Tema concreto del que trata el clip")
@@ -116,6 +126,16 @@ _TIME_RANGE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Unanchored variant used to detect ranges embedded in a longer prompt.
+_TIME_RANGE_SEARCH_RE = re.compile(
+    r"(?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d+)?"
+    r"\s*(?:al|a|hasta(?:\s+el)?|to|until|[-–—])\s*"
+    r"(?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d+)?",
+    re.IGNORECASE,
+)
+
+_CLIP_LIMIT_RE = re.compile(r"\b(\d{1,2})\s+clips?\b", re.IGNORECASE)
+
 
 def _parse_timestamp(token: str) -> float | None:
     parts = token.split(":")
@@ -143,6 +163,87 @@ def _parse_explicit_time_range(user_prompt: str) -> tuple[float, float] | None:
     if start_sec is None or end_sec is None or start_sec >= end_sec:
         return None
     return start_sec, end_sec
+
+
+def _prompt_has_explicit_time_range(user_prompt: str | None) -> bool:
+    return bool(user_prompt and _TIME_RANGE_SEARCH_RE.search(user_prompt))
+
+
+def _parse_requested_clip_limit(user_prompt: str | None) -> int | None:
+    if not user_prompt:
+        return None
+    match = _CLIP_LIMIT_RE.search(user_prompt)
+    if not match:
+        return None
+    limit = int(match.group(1))
+    return limit if limit > 0 else None
+
+
+def _segment_format_length(segment: dict) -> int:
+    return len(f"[{segment['start']:.1f}-{segment['end']:.1f}] {segment['text']}") + 1
+
+
+def _pick_chunk_cut(segments: list[dict], start_idx: int, target_idx: int) -> int:
+    low = max(start_idx + 1, target_idx - _CHUNK_CUT_SEARCH_SEGMENTS)
+    best_idx = target_idx
+    best_gap = float("-inf")
+    for idx in range(low, target_idx + 1):
+        if idx + 1 >= len(segments):
+            break
+        gap = segments[idx + 1]["start"] - segments[idx]["end"]
+        if gap > best_gap or (gap == best_gap and idx > best_idx):
+            best_gap = gap
+            best_idx = idx
+    return best_idx
+
+
+def _chunk_transcript(
+    segments: list[dict],
+    target_sec: float = _CHUNK_TARGET_SEC,
+    target_chars: int = _CHUNK_TARGET_CHARS,
+    overlap_sec: float = _CHUNK_OVERLAP_SEC,
+) -> list[list[dict]]:
+    """Split segments into overlapping chunks, cutting only at segment boundaries."""
+    if not segments:
+        return []
+
+    total_sec = segments[-1]["end"] - segments[0]["start"]
+    total_chars = sum(_segment_format_length(seg) for seg in segments)
+    if total_sec <= target_sec and total_chars <= target_chars:
+        return [list(segments)]
+
+    chunks: list[list[dict]] = []
+    start_idx = 0
+    total = len(segments)
+    while start_idx < total:
+        chunk_start = segments[start_idx]["start"]
+        chars = 0
+        target_idx = total - 1
+        for idx in range(start_idx, total):
+            chars += _segment_format_length(segments[idx])
+            if segments[idx]["end"] - chunk_start >= target_sec or chars >= target_chars:
+                target_idx = idx
+                break
+
+        if target_idx >= total - 1:
+            chunks.append(segments[start_idx:])
+            break
+
+        cut_idx = _pick_chunk_cut(segments, start_idx, target_idx)
+        chunks.append(segments[start_idx:cut_idx + 1])
+
+        cut_end_time = segments[cut_idx]["end"]
+        next_start = cut_idx
+        while (
+            next_start - 1 > start_idx
+            and segments[next_start - 1]["start"] >= cut_end_time - overlap_sec
+        ):
+            next_start -= 1
+        if next_start <= start_idx:
+            next_start = start_idx + 1
+        start_idx = next_start
+
+    return chunks
 
 
 def _snap_to_sentence_boundary(
@@ -193,11 +294,14 @@ def _snap_to_sentence_boundary(
 
 
 def _deduplicate_overlapping_clips(clips: list[dict]) -> list[dict]:
-    """Remove overlapping clips, keeping the one with the higher viral_score.
+    """Remove overlapping clips, preferring higher score then non-boundary clips.
 
     Overlap is defined as > _OVERLAP_THRESHOLD of the shorter clip's duration.
     """
-    clips = sorted(clips, key=lambda c: c["viral_score"], reverse=True)
+    clips = sorted(
+        clips,
+        key=lambda c: (-c["viral_score"], c.get("_touches_boundary", False), c["start"]),
+    )
     kept: list[dict] = []
     for candidate in clips:
         overlap_found = False
@@ -210,6 +314,91 @@ def _deduplicate_overlapping_clips(clips: list[dict]) -> list[dict]:
         if not overlap_found:
             kept.append(candidate)
     return kept
+
+
+def _format_chunk_text(segments: list[dict], peak_windows: set[int]) -> str:
+    lines = []
+    for seg in segments:
+        # High-energy label is a soft cue; LLM is explicitly told not to pick payoffs without setup
+        tag = " [Energía alta en voz/risas]" if int(seg["start"] // 5) in peak_windows else ""
+        lines.append(f"[{seg['start']:.1f}-{seg['end']:.1f}]{tag} {seg['text']}")
+    return "\n".join(lines)
+
+
+def _build_analysis_prompt(
+    compact_text: str,
+    user_prompt: str | None,
+    target_clips: int,
+    allow_long_clip: bool,
+) -> str:
+    if user_prompt:
+        duration_rule = (
+            ""
+            if allow_long_clip
+            else f"- Sin un rango temporal explícito, cada clip debe durar como máximo "
+                 f"{int(_SAFETY_MAX_CLIP_SEC)} segundos.\n"
+        )
+        return (
+            f"Eres un editor experto de vídeo. Analiza esta transcripción y extrae ÚNICAMENTE "
+            f"el clip o los clips que cumplan exactamente con la siguiente petición del usuario:\n"
+            f"PETICIÓN DEL USUARIO: \"{user_prompt}\"\n\n"
+            f"REGLAS ESTRICTAS:\n"
+            f"- Ignora cualquier otro momento del vídeo que no corresponda a la petición del usuario.\n"
+            f"- Si la petición menciona un tema o conversación (ej. 'toda la conversación de macarrones'), "
+            f"incluye el intercambio completo desde que empieza el tema hasta que termina.\n"
+            f"- Si la petición indica palabras o marcas de tiempo (ej. 'desde la palabra X del segundo 4 "
+            f"hasta la palabra Y del segundo 90'), respeta exactamente esos límites.\n"
+            f"{duration_rule}"
+            f"- Rellena topic, setup_context y payoff con la descripción del fragmento encontrado.\n"
+            f"- start_quote: primeras 4-6 palabras exactas de la transcripción donde empieza el clip.\n"
+            f"- end_quote: últimas 4-6 palabras exactas de la transcripción donde termina el clip.\n"
+            f"- Pon is_self_contained=true si el fragmento responde a la petición.\n\n"
+            f"TRANSCRIPCIÓN:\n{compact_text}"
+        )
+
+    return (
+        f"Eres un editor experto de TikTok y YouTube Shorts. Analiza esta transcripción y selecciona "
+        f"exactamente {target_clips + 2} clips virales de entre 30 y 55 segundos cada uno.\n\n"
+        f"REGLAS ESTRICTAS:\n"
+        f"- Nunca selecciones groserías, gritos o risas aisladas sin el contexto completo que las provoca.\n"
+        f"- La etiqueta [Energía alta en voz/risas] indica el CLÍMAX o REMATE del momento, no el inicio. "
+        f"El campo 'start' debe retroceder 10-25 segundos antes para incluir la pregunta, premisa o contexto.\n"
+        f"- Cada clip DEBE tener un inicio claro (setup) y un final claro (payoff) y ser comprensible "
+        f"por sí solo, sin haber visto el resto del video. Si no cumple esto, pon is_self_contained=false.\n"
+        f"- Rellena topic, setup_context y payoff ANTES de elegir start y end.\n"
+        f"- start_quote: primeras 4-6 palabras exactas de la transcripción donde empieza el setup.\n"
+        f"- end_quote: últimas 4-6 palabras exactas de la transcripción donde termina el payoff.\n\n"
+        f"TRANSCRIPCIÓN:\n{compact_text}"
+    )
+
+
+def _query_ollama(prompt: str) -> ClipSelection:
+    payload = {
+        "model": OLLAMA_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+        "format": ClipSelection.model_json_schema(),
+        "options": {"num_ctx": OLLAMA_NUM_CTX, "temperature": OLLAMA_TEMPERATURE},
+        # Release VRAM/RAM immediately so FFmpeg NVENC rendering can claim GPU memory
+        "keep_alive": 0,
+    }
+
+    last_exc: Exception | None = None
+    for _attempt in range(_MAX_ATTEMPTS):
+        req = urllib.request.Request(
+            OLLAMA_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return ClipSelection.model_validate_json(data["message"]["content"])
+        except (json.JSONDecodeError, ValidationError) as exc:
+            last_exc = exc
+
+    raise ValueError(f"Ollama returned invalid JSON after {_MAX_ATTEMPTS} attempts") from last_exc
 
 
 def analyze_transcript(
@@ -264,99 +453,70 @@ def analyze_transcript(
         target_clips = 6
 
     peak_windows = _detect_audio_peaks(audio_path)
+    allow_long_clip = bool(user_prompt and _prompt_has_explicit_time_range(user_prompt))
 
-    lines = []
-    for seg in segments:
-        # High-energy label is a soft cue; LLM is explicitly told not to pick payoffs without setup
-        tag = " [Energía alta en voz/risas]" if int(seg["start"] // 5) in peak_windows else ""
-        lines.append(f"[{seg['start']:.1f}-{seg['end']:.1f}]{tag} {seg['text']}")
-    compact_text = "\n".join(lines)
+    chunks = _chunk_transcript(
+        segments,
+        target_sec=_CHUNK_TARGET_SEC,
+        target_chars=_CHUNK_TARGET_CHARS,
+        overlap_sec=_CHUNK_OVERLAP_SEC,
+    )
+
+    all_candidates: list[dict] = []
+    for chunk_idx, chunk in enumerate(chunks):
+        compact_text = _format_chunk_text(chunk, peak_windows)
+        prompt = _build_analysis_prompt(compact_text, user_prompt, target_clips, allow_long_clip)
+        parsed = _query_ollama(prompt)
+
+        chunk_start = chunk[0]["start"]
+        chunk_end = chunk[-1]["end"]
+        is_first = chunk_idx == 0
+        is_last = chunk_idx == len(chunks) - 1
+        for clip in parsed.clips:
+            item = clip.model_dump()
+            item["_touches_boundary"] = (
+                (not is_first and item["start"] <= chunk_start + _BOUNDARY_EPS)
+                or (not is_last and item["end"] >= chunk_end - _BOUNDARY_EPS)
+            )
+            all_candidates.append(item)
 
     if user_prompt:
-        prompt = (
-            f"Eres un editor experto de vídeo. Analiza esta transcripción y extrae ÚNICAMENTE "
-            f"el clip o los clips que cumplan exactamente con la siguiente petición del usuario:\n"
-            f"PETICIÓN DEL USUARIO: \"{user_prompt}\"\n\n"
-            f"REGLAS ESTRICTAS:\n"
-            f"- Ignora cualquier otro momento del vídeo que no corresponda a la petición del usuario.\n"
-            f"- Si la petición menciona un tema o conversación (ej. 'toda la conversación de macarrones'), "
-            f"incluye el intercambio completo desde que empieza el tema hasta que termina.\n"
-            f"- Si la petición indica palabras o marcas de tiempo (ej. 'desde la palabra X del segundo 4 "
-            f"hasta la palabra Y del segundo 90'), respeta exactamente esos límites.\n"
-            f"- Rellena topic, setup_context y payoff con la descripción del fragmento encontrado.\n"
-            f"- start_quote: primeras 4-6 palabras exactas de la transcripción donde empieza el clip.\n"
-            f"- end_quote: últimas 4-6 palabras exactas de la transcripción donde termina el clip.\n"
-            f"- Pon is_self_contained=true si el fragmento responde a la petición.\n\n"
-            f"TRANSCRIPCIÓN:\n{compact_text}"
-        )
-    else:
-        prompt = (
-            f"Eres un editor experto de TikTok y YouTube Shorts. Analiza esta transcripción y selecciona "
-            f"exactamente {target_clips + 2} clips virales de entre 30 y 55 segundos cada uno.\n\n"
-            f"REGLAS ESTRICTAS:\n"
-            f"- Nunca selecciones groserías, gritos o risas aisladas sin el contexto completo que las provoca.\n"
-            f"- La etiqueta [Energía alta en voz/risas] indica el CLÍMAX o REMATE del momento, no el inicio. "
-            f"El campo 'start' debe retroceder 10-25 segundos antes para incluir la pregunta, premisa o contexto.\n"
-            f"- Cada clip DEBE tener un inicio claro (setup) y un final claro (payoff) y ser comprensible "
-            f"por sí solo, sin haber visto el resto del video. Si no cumple esto, pon is_self_contained=false.\n"
-            f"- Rellena topic, setup_context y payoff ANTES de elegir start y end.\n"
-            f"- start_quote: primeras 4-6 palabras exactas de la transcripción donde empieza el setup.\n"
-            f"- end_quote: últimas 4-6 palabras exactas de la transcripción donde termina el payoff.\n\n"
-            f"TRANSCRIPCIÓN:\n{compact_text}"
-        )
-
-    payload = {
-        "model": OLLAMA_MODEL,
-        "messages": [{"role": "user", "content": prompt}],
-        "stream": False,
-        "format": ClipSelection.model_json_schema(),
-        "options": {"num_ctx": OLLAMA_NUM_CTX, "temperature": OLLAMA_TEMPERATURE},
-        # Release VRAM/RAM immediately so FFmpeg NVENC rendering can claim GPU memory
-        "keep_alive": 0,
-    }
-
-    _MAX_ATTEMPTS = 2
-    last_exc: Exception | None = None
-    parsed: ClipSelection | None = None
-    for _attempt in range(_MAX_ATTEMPTS):
-        req = urllib.request.Request(
-            OLLAMA_URL,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=300) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            parsed = ClipSelection.model_validate_json(data["message"]["content"])
-            break
-        except (json.JSONDecodeError, ValidationError) as exc:
-            last_exc = exc
-    if parsed is None:
-        raise ValueError(f"Ollama returned invalid JSON after {_MAX_ATTEMPTS} attempts") from last_exc
-    if user_prompt:
-        valid_clips = [c for c in parsed.clips if c.start < c.end]
-        valid_clips.sort(key=lambda c: c.viral_score, reverse=True)
+        valid_clips = [c for c in all_candidates if c["start"] < c["end"]]
     else:
         valid_clips = [
-            c for c in parsed.clips
-            if c.is_self_contained and c.viral_score >= 7 and (c.end - c.start) >= 15
+            c for c in all_candidates
+            if c["is_self_contained"] and c["viral_score"] >= 7
+            and (c["end"] - c["start"]) >= 15
         ]
-        valid_clips.sort(key=lambda c: c.viral_score, reverse=True)
-        valid_clips = valid_clips[:target_clips]
 
     final_clips = []
     for c in valid_clips:
         anchored_start, anchored_end = _anchor_quotes_to_words(
-            c.start_quote, c.end_quote, c.start, c.end, words
+            c["start_quote"], c["end_quote"], c["start"], c["end"], words
         )
         s, e = _snap_to_sentence_boundary(anchored_start, anchored_end, words)
-        item = c.model_dump()
-        item["start"] = round(s, 2)
-        item["end"] = round(e, 2)
-        final_clips.append(item)
+        c["start"] = round(s, 2)
+        c["end"] = round(e, 2)
+        final_clips.append(c)
+
+    if user_prompt and not allow_long_clip:
+        final_clips = [
+            c for c in final_clips
+            if (c["end"] - c["start"]) <= _SAFETY_MAX_CLIP_SEC
+        ]
 
     final_clips = _deduplicate_overlapping_clips(final_clips)
+    final_clips.sort(key=lambda c: (-c["viral_score"], c["start"]))
+
+    if user_prompt:
+        requested_limit = _parse_requested_clip_limit(user_prompt)
+        if requested_limit is not None:
+            final_clips = final_clips[:requested_limit]
+    else:
+        final_clips = final_clips[:target_clips]
+
+    for clip in final_clips:
+        clip.pop("_touches_boundary", None)
 
     clips_path.write_text(json.dumps(final_clips, ensure_ascii=False, indent=2), encoding="utf-8")
     return clips_path

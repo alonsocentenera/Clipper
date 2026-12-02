@@ -11,7 +11,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.analyze import (
+    _SAFETY_MAX_CLIP_SEC,
     _anchor_quotes_to_words,
+    _chunk_transcript,
     _deduplicate_overlapping_clips,
     _parse_explicit_time_range,
     _snap_to_sentence_boundary,
@@ -158,6 +160,61 @@ class TestDeduplicateOverlappingClips:
         clips = [_make_clip(0, 40, 9)]
         result = _deduplicate_overlapping_clips(clips)
         assert len(result) == 1
+
+    def test_adjacent_chunk_duplicate_prefers_non_boundary(self) -> None:
+        boundary_clip = _make_clip(500, 540, 8)
+        boundary_clip["_touches_boundary"] = True
+        interior_clip = _make_clip(502, 542, 8)
+        interior_clip["_touches_boundary"] = False
+
+        result = _deduplicate_overlapping_clips([boundary_clip, interior_clip])
+
+        assert len(result) == 1
+        assert result[0]["start"] == pytest.approx(502)
+
+
+# ---------------------------------------------------------------------------
+# _chunk_transcript
+# ---------------------------------------------------------------------------
+
+def _make_segments(count: int, duration: float = 10.0, gap: float = 1.0, text: str = "texto") -> list[dict]:
+    return [
+        {"start": i * duration, "end": i * duration + duration - gap, "text": text}
+        for i in range(count)
+    ]
+
+
+class TestChunkTranscript:
+    def test_short_transcript_stays_single_chunk(self) -> None:
+        segments = _make_segments(10)
+        chunks = _chunk_transcript(segments)
+
+        assert len(chunks) == 1
+        assert chunks[0] == segments
+
+    def test_long_transcript_splits_with_overlap_at_segment_boundaries(self) -> None:
+        segments = _make_segments(400)
+        chunks = _chunk_transcript(segments)
+
+        assert len(chunks) > 1
+        assert chunks[0][0] is segments[0]
+        assert chunks[-1][-1] is segments[-1]
+
+        segment_ids = {id(seg) for seg in segments}
+        for chunk in chunks:
+            assert chunk
+            assert all(id(seg) in segment_ids for seg in chunk)
+
+        for previous, following in zip(chunks, chunks[1:]):
+            overlap = previous[-1]["end"] - following[0]["start"]
+            assert following[0]["start"] < previous[-1]["end"]
+            assert 100 <= overlap <= 200
+
+    def test_character_target_can_split_before_duration_target(self) -> None:
+        segments = _make_segments(800, duration=1.0, gap=0.1, text="x" * 60)
+        chunks = _chunk_transcript(segments)
+
+        assert len(chunks) > 1
 
 
 # ---------------------------------------------------------------------------
@@ -433,3 +490,118 @@ class TestGuidedPromptAnalysis:
         assert len(clips) == 1
         assert clips[0]["viral_score"] == 4
         assert clips[0]["topic"] == "macarrones"
+
+    def test_guided_mode_rejects_hallucinated_13_minute_clip(self, tmp_path: Path) -> None:
+        project_dir, transcript_path, words_path, audio_path = self._build_project(tmp_path, words=[])
+        (project_dir / "clips.json").write_text("[]", encoding="utf-8")
+
+        long_clip = {
+            "topic": "charla",
+            "setup_context": "inicio",
+            "payoff": "final",
+            "is_self_contained": True,
+            "start_quote": "hola",
+            "end_quote": "nuevo",
+            "start": 0.0,
+            "end": 780.0,
+            "viral_score": 9,
+            "title": "Clip gigante",
+        }
+        ollama_resp = json.dumps({"message": {"content": json.dumps({"clips": [long_clip]})}}).encode()
+
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch("src.analyze.urllib.request.urlopen", side_effect=_fake_urlopen([ollama_resp])),
+        ):
+            clips_path = analyze_transcript(
+                transcript_path,
+                words_path,
+                audio_path,
+                project_dir,
+                user_prompt="sácame el mejor momento de la conversación",
+            )
+
+        clips = json.loads(clips_path.read_text(encoding="utf-8"))
+        assert clips == []
+        assert 780.0 > _SAFETY_MAX_CLIP_SEC
+
+    def test_guided_mode_allows_long_clip_when_prompt_has_explicit_range(self, tmp_path: Path) -> None:
+        project_dir, transcript_path, words_path, audio_path = self._build_project(tmp_path, words=[])
+        (project_dir / "clips.json").write_text("[]", encoding="utf-8")
+
+        long_clip = {
+            "topic": "charla",
+            "setup_context": "inicio",
+            "payoff": "final",
+            "is_self_contained": True,
+            "start_quote": "hola",
+            "end_quote": "nuevo",
+            "start": 0.0,
+            "end": 780.0,
+            "viral_score": 9,
+            "title": "Clip largo pedido",
+        }
+        ollama_resp = json.dumps({"message": {"content": json.dumps({"clips": [long_clip]})}}).encode()
+
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch("src.analyze.urllib.request.urlopen", side_effect=_fake_urlopen([ollama_resp])),
+        ):
+            clips_path = analyze_transcript(
+                transcript_path,
+                words_path,
+                audio_path,
+                project_dir,
+                user_prompt="quiero un clip del 0:00 al 13:00",
+            )
+
+        clips = json.loads(clips_path.read_text(encoding="utf-8"))
+        assert len(clips) == 1
+
+
+# ---------------------------------------------------------------------------
+# Chunked analysis: adjacent chunks must not duplicate clips
+# ---------------------------------------------------------------------------
+
+class TestChunkedAnalysis:
+    def test_overlapping_clips_from_adjacent_chunks_merge(self, tmp_path: Path) -> None:
+        segments = _make_segments(120)
+        transcript_path = tmp_path / "transcript.json"
+        words_path = tmp_path / "words.json"
+        transcript_path.write_text(json.dumps(segments), encoding="utf-8")
+        words_path.write_text("[]", encoding="utf-8")
+        audio_path = tmp_path / "audio.m4a"
+        audio_path.write_bytes(b"")
+
+        clip = {
+            "topic": "demo",
+            "setup_context": "intro",
+            "payoff": "reveal",
+            "is_self_contained": True,
+            "start_quote": "",
+            "end_quote": "",
+            "start": 800.0,
+            "end": 830.0,
+            "viral_score": 8,
+            "title": "Clip compartido",
+        }
+        ollama_resp = json.dumps({"message": {"content": json.dumps({"clips": [clip]})}}).encode()
+
+        chunks = _chunk_transcript(segments)
+        assert len(chunks) > 1
+
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch(
+                "src.analyze.urllib.request.urlopen",
+                side_effect=_fake_urlopen([ollama_resp] * len(chunks)),
+            ),
+        ):
+            clips_path = analyze_transcript(
+                transcript_path, words_path, audio_path, tmp_path, force=True
+            )
+
+        clips = json.loads(clips_path.read_text(encoding="utf-8"))
+        assert len(clips) == 1
+        assert clips[0]["start"] == pytest.approx(799.75)
+        assert clips[0]["end"] == pytest.approx(830.45)
