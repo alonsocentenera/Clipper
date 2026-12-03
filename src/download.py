@@ -2,6 +2,7 @@ from pathlib import Path
 import hashlib
 import re
 import subprocess
+import sys
 from src.config import PROJECTS_DIR
 
 
@@ -43,8 +44,12 @@ def _ingest_local(source: Path) -> tuple[Path, Path, Path]:
     return project_dir, video_path, audio_path
 
 
-def download_media(source: str) -> tuple[Path, Path, Path]:
-    """Download or ingest a video from a YouTube URL or a local file path."""
+def download_media(source: str, progress_to_stderr: bool = False) -> tuple[Path, Path, Path]:
+    """Download or ingest a video from a YouTube URL or a local file path.
+
+    When ``progress_to_stderr`` is set, yt-dlp's stdout is redirected to stderr so
+    machine-readable progress emitted on stdout by callers stays parseable.
+    """
     candidate = Path(source)
     if candidate.is_file():
         return _ingest_local(candidate)
@@ -66,6 +71,7 @@ def download_media(source: str) -> tuple[Path, Path, Path]:
                 source,
             ],
             check=True,
+            stdout=sys.stderr if progress_to_stderr else None,
         )
 
     if not audio_path.exists():

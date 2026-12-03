@@ -15,6 +15,7 @@ sys.modules.setdefault("torch", MagicMock())
 sys.modules.setdefault("cv2", MagicMock())
 
 import src.pipeline as _pipeline  # noqa: E402
+from src.analyze import ClipSelection, analyze_transcript as _analyze_transcript  # noqa: E402
 from src.pipeline import _load_only_render_artifacts  # noqa: E402
 
 
@@ -206,3 +207,242 @@ class TestPromptFlag:
         _, kwargs = mock_analyze.call_args
         assert kwargs["force"] is False
         assert kwargs["user_prompt"] is None
+
+
+# ---------------------------------------------------------------------------
+# --json-progress machine-readable output
+# ---------------------------------------------------------------------------
+
+def _fake_analyze(clips_path: Path, total_chunks: int = 2):
+    def _analyze(transcript_path, words_path, audio_path, project_dir,
+                 force=False, user_prompt=None, on_progress=None):
+        if on_progress is not None:
+            for chunk in range(1, total_chunks + 1):
+                on_progress(chunk, total_chunks)
+        return clips_path
+
+    return _analyze
+
+
+def _run_main(
+    tmp_path: Path,
+    extra_args: list[str],
+    clips: list[dict] | None = None,
+    total_chunks: int = 2,
+) -> tuple[Path, MagicMock, MagicMock]:
+    project_dir = tmp_path / "proyectos" / "test_proj"
+    project_dir.mkdir(parents=True)
+    fake_video = project_dir / "video.mp4"
+    fake_audio = project_dir / "audio.m4a"
+    transcript_path = project_dir / "transcript.json"
+    words_path = project_dir / "words.json"
+    clips_path = project_dir / "clips.json"
+
+    fake_video.write_bytes(b"fake")
+    fake_audio.write_bytes(b"fake")
+    transcript_path.write_text("[]", encoding="utf-8")
+    words_path.write_text(json.dumps(_SAMPLE_WORDS), encoding="utf-8")
+    clips_path.write_text(json.dumps(clips or _SAMPLE_CLIPS), encoding="utf-8")
+
+    mock_analyze = MagicMock(side_effect=_fake_analyze(clips_path, total_chunks))
+    mock_render = MagicMock()
+    argv = ["src.pipeline", str(fake_video), *extra_args]
+
+    with (
+        patch.object(_pipeline, "download_media", return_value=(project_dir, fake_video, fake_audio)),
+        patch.object(_pipeline, "transcribe_audio", return_value=(transcript_path, words_path)),
+        patch.object(_pipeline, "analyze_transcript", mock_analyze),
+        patch.object(_pipeline, "render_clip", mock_render),
+        patch("sys.argv", argv),
+    ):
+        _pipeline.main()
+
+    return project_dir, mock_analyze, mock_render
+
+
+def _parse_stdout(capsys: pytest.CaptureFixture[str]) -> list[dict]:
+    out = capsys.readouterr().out
+    lines = [line for line in out.splitlines() if line.strip()]
+    assert lines, "expected JSON Lines on stdout"
+    return [json.loads(line) for line in lines]
+
+
+class TestJsonProgress:
+    """--json-progress must produce strictly machine-readable stdout."""
+
+    def test_every_stdout_line_is_valid_json_with_expected_keys(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _run_main(tmp_path, ["--json-progress"])
+        events = _parse_stdout(capsys)
+
+        for event in events:
+            assert {"stage", "status", "percent", "message", "data"} <= event.keys()
+            assert 0 <= event["percent"] <= 100
+
+    def test_stage_lifecycle_is_emitted(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _run_main(tmp_path, ["--json-progress"])
+        events = _parse_stdout(capsys)
+
+        for stage in ("download", "transcribe", "analyze", "render"):
+            statuses = [e["status"] for e in events if e["stage"] == stage]
+            assert "started" in statuses
+            assert "completed" in statuses
+
+    def test_analyze_chunk_progress_emitted(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _run_main(tmp_path, ["--json-progress"], total_chunks=3)
+        events = _parse_stdout(capsys)
+
+        chunk_events = [
+            e for e in events if e["stage"] == "analyze" and e["status"] == "progress"
+        ]
+        assert [e["data"]["current_chunk"] for e in chunk_events] == [1, 2, 3]
+        assert all(e["data"]["total_chunks"] == 3 for e in chunk_events)
+
+    def test_render_clip_progress_emitted(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        clips = [_SAMPLE_CLIPS[0], {**_SAMPLE_CLIPS[0], "start": 50.0, "end": 80.0}]
+        _run_main(tmp_path, ["--json-progress"], clips=clips)
+        events = _parse_stdout(capsys)
+
+        clip_events = [
+            e for e in events if e["stage"] == "render" and e["status"] == "progress"
+        ]
+        assert [e["data"]["current_clip"] for e in clip_events] == [1, 2]
+        assert all(e["data"]["total_clips"] == 2 for e in clip_events)
+        assert [e["percent"] for e in clip_events] == [50, 100]
+
+    def test_done_event_lists_generated_clips(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _run_main(tmp_path, ["--json-progress"])
+        events = _parse_stdout(capsys)
+
+        done = events[-1]
+        assert done["stage"] == "done"
+        assert done["status"] == "completed"
+        assert done["data"]["clips"] == [str(tmp_path / "proyectos" / "test_proj" / "clips" / "clip_01.mp4")]
+
+    def test_download_redirects_tool_output_off_stdout(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        project_dir = tmp_path / "proyectos" / "test_proj"
+        project_dir.mkdir(parents=True)
+        fake_video = project_dir / "video.mp4"
+        fake_audio = project_dir / "audio.m4a"
+        fake_video.write_bytes(b"fake")
+        fake_audio.write_bytes(b"fake")
+        words_path = project_dir / "words.json"
+        words_path.write_text(json.dumps(_SAMPLE_WORDS), encoding="utf-8")
+        clips_path = project_dir / "clips.json"
+        clips_path.write_text(json.dumps(_SAMPLE_CLIPS), encoding="utf-8")
+
+        mock_download = MagicMock(return_value=(project_dir, fake_video, fake_audio))
+        argv = ["src.pipeline", str(fake_video), "--json-progress"]
+
+        with (
+            patch.object(_pipeline, "download_media", mock_download),
+            patch.object(_pipeline, "transcribe_audio",
+                         return_value=(project_dir / "transcript.json", words_path)),
+            patch.object(_pipeline, "analyze_transcript", MagicMock(return_value=clips_path)),
+            patch.object(_pipeline, "render_clip", MagicMock()),
+            patch("sys.argv", argv),
+        ):
+            _pipeline.main()
+
+        assert mock_download.call_args.kwargs["progress_to_stderr"] is True
+
+    def test_default_mode_keeps_human_readable_output(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _run_main(tmp_path, [])
+        out = capsys.readouterr().out
+        lines = [line for line in out.splitlines() if line.strip()]
+
+        assert "1/4 Descargando vídeo y audio..." in lines
+        assert "2/4 Transcribiendo con Faster-Whisper..." in lines
+        assert "3/4 Analizando mejores clips + picos de audio..." in lines
+        assert any(line.startswith("4/4 Renderizando") for line in lines)
+        assert "¡Terminado! Clips guardados en:" in out
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(lines[0])
+
+
+# ---------------------------------------------------------------------------
+# analyze_transcript on_progress callback
+# ---------------------------------------------------------------------------
+
+class TestAnalyzeOnProgress:
+    def test_callback_receives_each_chunk(self, tmp_path: Path) -> None:
+        segments = [
+            {"start": i * 20.0, "end": (i + 1) * 20.0, "text": "hola mundo"}
+            for i in range(150)
+        ]
+        transcript_path = tmp_path / "transcript.json"
+        words_path = tmp_path / "words.json"
+        audio_path = tmp_path / "audio.m4a"
+        transcript_path.write_text(json.dumps(segments), encoding="utf-8")
+        words_path.write_text("[]", encoding="utf-8")
+        audio_path.write_bytes(b"fake")
+
+        calls: list[tuple[int, int]] = []
+
+        with (
+            patch("src.analyze._query_ollama", return_value=ClipSelection(clips=[])),
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+        ):
+            _analyze_transcript(
+                transcript_path,
+                words_path,
+                audio_path,
+                tmp_path,
+                force=True,
+                on_progress=lambda current, total: calls.append((current, total)),
+            )
+
+        assert len(calls) > 1, "transcript should split into multiple chunks"
+        assert {total for _, total in calls} == {len(calls)}
+        assert [current for current, _ in calls] == list(range(1, len(calls) + 1))
+
+    def test_progress_fires_only_after_chunk_query_completes(self, tmp_path: Path) -> None:
+        segments = [
+            {"start": i * 20.0, "end": (i + 1) * 20.0, "text": "hola mundo"}
+            for i in range(150)
+        ]
+        transcript_path = tmp_path / "transcript.json"
+        words_path = tmp_path / "words.json"
+        audio_path = tmp_path / "audio.m4a"
+        transcript_path.write_text(json.dumps(segments), encoding="utf-8")
+        words_path.write_text("[]", encoding="utf-8")
+        audio_path.write_bytes(b"fake")
+
+        completed_queries = 0
+        reported_at_query_count: list[int] = []
+
+        def fake_query(prompt: str) -> ClipSelection:
+            nonlocal completed_queries
+            completed_queries += 1
+            return ClipSelection(clips=[])
+
+        def on_progress(current: int, total: int) -> None:
+            reported_at_query_count.append(completed_queries)
+
+        with (
+            patch("src.analyze._query_ollama", side_effect=fake_query),
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+        ):
+            _analyze_transcript(
+                transcript_path,
+                words_path,
+                audio_path,
+                tmp_path,
+                force=True,
+                on_progress=on_progress,
+            )
+
+        assert reported_at_query_count == list(range(1, completed_queries + 1))

@@ -1,6 +1,7 @@
 import hashlib
 import re
 import shutil
+import sys
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
@@ -168,3 +169,33 @@ class TestYouTubeDownload:
         cmd_strings = [str(c) for c in mock_run.call_args_list]
         assert any("yt-dlp" in c for c in cmd_strings)
         assert any("ffmpeg" in c for c in cmd_strings)
+
+    def test_ytdlp_stdout_keeps_default_when_progress_not_redirected(self, tmp_path: Path) -> None:
+        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+        with (
+            patch("src.download.PROJECTS_DIR", tmp_path / "proyectos"),
+            patch("src.download.subprocess.run") as mock_run,
+        ):
+            mock_run.return_value = MagicMock(returncode=0)
+            download_media(url)
+
+        ytdlp_call = next(c for c in mock_run.call_args_list if "yt-dlp" in c.args[0])
+        assert ytdlp_call.kwargs["stdout"] is None
+
+    def test_ytdlp_stdout_redirected_to_stderr_for_json_progress(self, tmp_path: Path) -> None:
+        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+        with (
+            patch("src.download.PROJECTS_DIR", tmp_path / "proyectos"),
+            patch("src.download.subprocess.run") as mock_run,
+        ):
+            mock_run.return_value = MagicMock(returncode=0)
+            download_media(url, progress_to_stderr=True)
+
+        calls = mock_run.call_args_list
+        ytdlp_call = next(c for c in calls if "yt-dlp" in c.args[0])
+        ffmpeg_call = next(c for c in calls if "ffmpeg" in c.args[0])
+
+        assert ytdlp_call.kwargs["stdout"] is sys.stderr
+        assert ffmpeg_call.kwargs.get("stdout") is None

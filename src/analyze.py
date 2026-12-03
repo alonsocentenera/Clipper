@@ -2,6 +2,7 @@ import json
 import re
 import subprocess
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -408,6 +409,7 @@ def analyze_transcript(
     project_dir: Path,
     force: bool = False,
     user_prompt: str | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> Path:
     """Run LLM clip selection (or direct time-range extraction) and write clips.json."""
     clips_path = project_dir / "clips.json"
@@ -463,10 +465,14 @@ def analyze_transcript(
     )
 
     all_candidates: list[dict] = []
+    total_chunks = len(chunks)
     for chunk_idx, chunk in enumerate(chunks):
         compact_text = _format_chunk_text(chunk, peak_windows)
         prompt = _build_analysis_prompt(compact_text, user_prompt, target_clips, allow_long_clip)
         parsed = _query_ollama(prompt)
+
+        if on_progress is not None:
+            on_progress(chunk_idx + 1, total_chunks)
 
         chunk_start = chunk[0]["start"]
         chunk_end = chunk[-1]["end"]
