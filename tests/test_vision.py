@@ -1,6 +1,87 @@
+import numpy as np
 import pytest
 
-from src.vision import _even
+from src import vision
+from src.vision import _even, detect_streamer_webcam
+
+
+class _FakeCv2:
+    CAP_PROP_FRAME_WIDTH = 3
+    CAP_PROP_FRAME_HEIGHT = 4
+    CAP_PROP_POS_MSEC = 0
+    COLOR_BGR2GRAY = 6
+    INTER_AREA = 1
+
+    def __init__(self, frames: list[np.ndarray], width: int, height: int) -> None:
+        self.VideoCapture = lambda _: _FakeCapture(frames, width, height)
+
+    @staticmethod
+    def cvtColor(frame: np.ndarray, code: int) -> np.ndarray:
+        return frame[..., 0]
+
+    @staticmethod
+    def resize(image: np.ndarray, size: tuple[int, int], interpolation: int = 0) -> np.ndarray:
+        height, width = image.shape[:2]
+        y_idx = np.linspace(0, height - 1, size[1]).astype(int)
+        x_idx = np.linspace(0, width - 1, size[0]).astype(int)
+        return image[np.ix_(y_idx, x_idx)]
+
+    @staticmethod
+    def absdiff(first: np.ndarray, second: np.ndarray) -> np.ndarray:
+        return np.abs(first.astype(np.int16) - second.astype(np.int16)).astype(np.uint8)
+
+
+class _FakeCapture:
+    def __init__(self, frames: list[np.ndarray], width: int, height: int) -> None:
+        self._frames = iter(frames)
+        self._width = width
+        self._height = height
+
+    def isOpened(self) -> bool:
+        return True
+
+    def get(self, prop: int) -> float:
+        if prop == _FakeCv2.CAP_PROP_FRAME_WIDTH:
+            return float(self._width)
+        if prop == _FakeCv2.CAP_PROP_FRAME_HEIGHT:
+            return float(self._height)
+        return 0.0
+
+    def set(self, prop: int, value: float) -> bool:
+        return True
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        frame = next(self._frames, None)
+        return (frame is not None, frame)
+
+    def release(self) -> None:
+        return None
+
+
+class _FakeCascade:
+    def __init__(self, faces: list[tuple[int, int, int, int]]) -> None:
+        self._faces = faces
+
+    def detectMultiScale(self, *args: object, **kwargs: object) -> list[tuple[int, int, int, int]]:
+        return self._faces
+
+
+@pytest.fixture
+def install_fake_vision(monkeypatch: pytest.MonkeyPatch):
+    def _install(
+        faces: list[tuple[int, int, int, int]],
+        frames: list[np.ndarray],
+        width: int = 800,
+        height: int = 800,
+    ) -> None:
+        monkeypatch.setattr(vision, "cv2", _FakeCv2(frames, width, height))
+        monkeypatch.setattr(vision, "_load_face_cascade", lambda: _FakeCascade(faces))
+
+    return _install
+
+
+def _frames(count: int = 7) -> list[np.ndarray]:
+    return [np.zeros((800, 800, 3), dtype=np.uint8) for _ in range(count)]
 
 
 @pytest.mark.parametrize(
@@ -18,3 +99,38 @@ from src.vision import _even
 )
 def test_even_returns_lower_even_value_with_floor_of_two(value: int, expected: int) -> None:
     assert _even(value) == expected
+
+
+@pytest.mark.parametrize(
+    "face_box",
+    [
+        (350, 300, 80, 100),
+        (40, 50, 200, 250),
+    ],
+)
+def test_detect_streamer_webcam_rejects_full_screen_speaker(
+    install_fake_vision,
+    face_box: tuple[int, int, int, int],
+) -> None:
+    install_fake_vision([face_box], _frames())
+
+    assert detect_streamer_webcam("video.mp4", 0.0, 30.0) is None
+
+
+def test_detect_streamer_webcam_rejects_static_face_region(install_fake_vision) -> None:
+    poster = np.zeros((800, 800, 3), dtype=np.uint8)
+    poster[60:220, 60:200] = 200
+    install_fake_vision([(60, 60, 140, 160)], [poster.copy() for _ in range(7)])
+
+    assert detect_streamer_webcam("video.mp4", 0.0, 30.0) is None
+
+
+def test_detect_streamer_webcam_accepts_moving_edge_face(install_fake_vision) -> None:
+    frames = []
+    for offset in range(7):
+        frame = np.zeros((800, 800, 3), dtype=np.uint8)
+        frame[150:190, 70 + offset * 10 : 90 + offset * 10] = 255
+        frames.append(frame)
+    install_fake_vision([(60, 60, 140, 160)], frames)
+
+    assert detect_streamer_webcam("video.mp4", 0.0, 30.0) is not None

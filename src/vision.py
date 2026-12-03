@@ -14,8 +14,80 @@ class WebcamBox:
     h: int
 
 
+@dataclass(frozen=True)
+class _FaceSample:
+    frame_idx: int
+    x: int
+    y: int
+    w: int
+    h: int
+
+
+_CENTRAL_ZONE_MIN = 0.30
+_CENTRAL_ZONE_MAX = 0.70
+_PROMINENT_FACE_WIDTH_RATIO = 0.05
+_LARGE_FACE_WIDTH_RATIO = 0.18
+_PIP_MIN_WIDTH_RATIO = 0.04
+_PIP_MAX_WIDTH_RATIO = 0.22
+_PIP_EDGE_ZONE_RATIO = 0.25
+_MIN_DETECTIONS = 3
+_MOTION_CROP_SIZE = (64, 64)
+# Haar boxes are stable on posters; real webcam faces move more than this.
+_STATIC_MOTION_THRESHOLD = 2.5
+
+
 def _even(value: int) -> int:
     return max(2, (int(value) // 2) * 2)
+
+
+def _load_face_cascade() -> cv2.CascadeClassifier:
+    cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+    return cv2.CascadeClassifier(cascade_path)
+
+
+def _is_full_screen_face(x: int, y: int, w: int, h: int, vid_w: int, vid_h: int) -> bool:
+    width_ratio = w / vid_w
+    cx_ratio = (x + w / 2) / vid_w
+    cy_ratio = (y + h / 2) / vid_h
+    in_central_zone = (
+        _CENTRAL_ZONE_MIN <= cx_ratio <= _CENTRAL_ZONE_MAX
+        and _CENTRAL_ZONE_MIN <= cy_ratio <= _CENTRAL_ZONE_MAX
+    )
+    return width_ratio > _LARGE_FACE_WIDTH_RATIO or (
+        width_ratio >= _PROMINENT_FACE_WIDTH_RATIO and in_central_zone
+    )
+
+
+def _is_pip_candidate(x: int, y: int, w: int, h: int, vid_w: int, vid_h: int) -> bool:
+    width_ratio = w / vid_w
+    cx_ratio = (x + w / 2) / vid_w
+    cy_ratio = (y + h / 2) / vid_h
+    in_edge_zone = (
+        cx_ratio <= _PIP_EDGE_ZONE_RATIO
+        or cx_ratio >= 1.0 - _PIP_EDGE_ZONE_RATIO
+        or cy_ratio <= _PIP_EDGE_ZONE_RATIO
+        or cy_ratio >= 1.0 - _PIP_EDGE_ZONE_RATIO
+    )
+    return _PIP_MIN_WIDTH_RATIO <= width_ratio <= _PIP_MAX_WIDTH_RATIO and in_edge_zone
+
+
+def _normalized_crop(gray: np.ndarray, x: int, y: int, w: int, h: int) -> np.ndarray:
+    frame_h, frame_w = gray.shape[:2]
+    x0 = max(0, x)
+    y0 = max(0, y)
+    x1 = min(frame_w, x + w)
+    y1 = min(frame_h, y + h)
+    crop = gray[y0:y1, x0:x1]
+    if crop.size == 0:
+        return np.zeros((_MOTION_CROP_SIZE[1], _MOTION_CROP_SIZE[0]), dtype=np.uint8)
+    return cv2.resize(crop, _MOTION_CROP_SIZE, interpolation=cv2.INTER_AREA)
+
+
+def _has_motion(crops: list[np.ndarray]) -> bool:
+    if len(crops) < 2:
+        return False
+    diffs = [float(np.mean(cv2.absdiff(prev, curr))) for prev, curr in zip(crops, crops[1:])]
+    return float(np.mean(diffs)) >= _STATIC_MOTION_THRESHOLD
 
 
 def detect_streamer_webcam(
@@ -35,11 +107,11 @@ def detect_streamer_webcam(
         cap.release()
         return None
 
-    cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-    face_cascade = cv2.CascadeClassifier(cascade_path)
+    face_cascade = _load_face_cascade()
 
     timestamps = np.linspace(start_sec + 0.5, max(start_sec + 0.6, end_sec - 0.5), samples)
-    detections: list[tuple[int, int, int, int]] = []
+    detections: list[_FaceSample] = []
+    sampled_frames: list[np.ndarray] = []
 
     for ts in timestamps:
         cap.set(cv2.CAP_PROP_POS_MSEC, float(ts) * 1000.0)
@@ -48,6 +120,8 @@ def detect_streamer_webcam(
             continue
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        frame_idx = len(sampled_frames)
+        sampled_frames.append(gray)
         faces = face_cascade.detectMultiScale(
             gray,
             scaleFactor=1.15,
@@ -56,29 +130,37 @@ def detect_streamer_webcam(
         )
 
         for (fx, fy, fw, fh) in faces:
-            width_ratio = fw / vid_w
-            cx_ratio = (fx + fw / 2) / vid_w
-            cy_ratio = (fy + fh / 2) / vid_h
-
-            is_pip_size = 0.04 <= width_ratio <= 0.22
-            is_edge_zone = (cx_ratio <= 0.35 or cx_ratio >= 0.65) or (cy_ratio <= 0.35 or cy_ratio >= 0.65)
-            if is_pip_size and is_edge_zone:
-                detections.append((int(fx), int(fy), int(fw), int(fh)))
+            fx, fy, fw, fh = int(fx), int(fy), int(fw), int(fh)
+            if _is_full_screen_face(fx, fy, fw, fh, vid_w, vid_h):
+                cap.release()
+                return None
+            if _is_pip_candidate(fx, fy, fw, fh, vid_w, vid_h):
+                detections.append(_FaceSample(frame_idx, fx, fy, fw, fh))
 
     cap.release()
-    if len(detections) < 3:
+    if len(detections) < _MIN_DETECTIONS:
         return None
 
-    arr = np.array(detections, dtype=np.float32)
+    arr = np.array([(d.x, d.y, d.w, d.h) for d in detections], dtype=np.float32)
     med_x, med_y, _, _ = np.median(arr, axis=0)
     consistent = [
         d for d in detections
-        if abs(d[0] - med_x) < vid_w * 0.08 and abs(d[1] - med_y) < vid_h * 0.08
+        if abs(d.x - med_x) < vid_w * 0.08 and abs(d.y - med_y) < vid_h * 0.08
     ]
-    if len(consistent) < 3:
+    if len(consistent) < _MIN_DETECTIONS:
         return None
 
-    fx, fy, fw, fh = np.median(np.array(consistent, dtype=np.float32), axis=0)
+    fx, fy, fw, fh = np.median(
+        np.array([(d.x, d.y, d.w, d.h) for d in consistent], dtype=np.float32), axis=0
+    )
+
+    frame_indices = sorted({d.frame_idx for d in consistent})
+    motion_crops = [
+        _normalized_crop(sampled_frames[i], int(fx), int(fy), int(fw), int(fh))
+        for i in frame_indices
+    ]
+    if len(motion_crops) >= 2 and not _has_motion(motion_crops):
+        return None
 
     box_w = fw * 3.1
     box_h = box_w / target_aspect
