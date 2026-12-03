@@ -1,6 +1,7 @@
 import json
 import re
 import subprocess
+import sys
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -18,15 +19,19 @@ _PAD_LEAD = 0.25
 _PAD_TAIL = 0.45
 _OVERLAP_THRESHOLD = 0.30
 
-# Long transcripts are split so each Ollama request stays within num_ctx.
-_CHUNK_TARGET_SEC = 840.0
-_CHUNK_TARGET_CHARS = 14_000
-_CHUNK_OVERLAP_SEC = 150.0
+# Long transcripts are split so prompt + JSON reply fit inside num_ctx=8192.
+# Spanish transcripts tokenize poorly, so 9000 chars is the safe ceiling.
+_CHUNK_TARGET_SEC = 600.0
+_CHUNK_TARGET_CHARS = 9000
+_CHUNK_OVERLAP_SEC = 120.0
 _CHUNK_CUT_SEARCH_SEGMENTS = 10
 # Guided prompts must not yield multi-minute hallucinated clips.
 _SAFETY_MAX_CLIP_SEC = 120.0
 _BOUNDARY_EPS = 1.0
 _MAX_ATTEMPTS = 2
+# Asking a chunk for the full-video target bloats the JSON beyond num_ctx.
+_MULTI_CHUNK_MAX_CLIPS = 3
+_OLLAMA_NUM_PREDICT = 2048
 
 
 class ClipCandidate(BaseModel):
@@ -351,6 +356,7 @@ def _build_analysis_prompt(
             f"hasta la palabra Y del segundo 90'), respeta exactamente esos límites.\n"
             f"{duration_rule}"
             f"- Rellena topic, setup_context y payoff con la descripción del fragmento encontrado.\n"
+            f"- Sé breve: topic, setup_context y payoff en una sola frase corta cada uno.\n"
             f"- start_quote: primeras 4-6 palabras exactas de la transcripción donde empieza el clip.\n"
             f"- end_quote: últimas 4-6 palabras exactas de la transcripción donde termina el clip.\n"
             f"- Pon is_self_contained=true si el fragmento responde a la petición.\n\n"
@@ -359,7 +365,7 @@ def _build_analysis_prompt(
 
     return (
         f"Eres un editor experto de TikTok y YouTube Shorts. Analiza esta transcripción y selecciona "
-        f"exactamente {target_clips + 2} clips virales de entre 30 y 55 segundos cada uno.\n\n"
+        f"exactamente {target_clips} clips virales de entre 30 y 55 segundos cada uno.\n\n"
         f"REGLAS ESTRICTAS:\n"
         f"- Nunca selecciones groserías, gritos o risas aisladas sin el contexto completo que las provoca.\n"
         f"- La etiqueta [Energía alta en voz/risas] indica el CLÍMAX o REMATE del momento, no el inicio. "
@@ -367,6 +373,7 @@ def _build_analysis_prompt(
         f"- Cada clip DEBE tener un inicio claro (setup) y un final claro (payoff) y ser comprensible "
         f"por sí solo, sin haber visto el resto del video. Si no cumple esto, pon is_self_contained=false.\n"
         f"- Rellena topic, setup_context y payoff ANTES de elegir start y end.\n"
+        f"- Sé breve: topic, setup_context, payoff y title en una sola frase corta cada uno.\n"
         f"- start_quote: primeras 4-6 palabras exactas de la transcripción donde empieza el setup.\n"
         f"- end_quote: últimas 4-6 palabras exactas de la transcripción donde termina el payoff.\n\n"
         f"TRANSCRIPCIÓN:\n{compact_text}"
@@ -379,7 +386,11 @@ def _query_ollama(prompt: str) -> ClipSelection:
         "messages": [{"role": "user", "content": prompt}],
         "stream": False,
         "format": ClipSelection.model_json_schema(),
-        "options": {"num_ctx": OLLAMA_NUM_CTX, "temperature": OLLAMA_TEMPERATURE},
+        "options": {
+            "num_ctx": OLLAMA_NUM_CTX,
+            "num_predict": _OLLAMA_NUM_PREDICT,
+            "temperature": OLLAMA_TEMPERATURE,
+        },
         # Release VRAM/RAM immediately so FFmpeg NVENC rendering can claim GPU memory
         "keep_alive": 0,
     }
@@ -466,13 +477,29 @@ def analyze_transcript(
 
     all_candidates: list[dict] = []
     total_chunks = len(chunks)
+    # A chunk only needs a few candidates: the global limit is applied after merging.
+    per_chunk_target = (
+        target_clips + 2 if total_chunks == 1 else min(target_clips, _MULTI_CHUNK_MAX_CLIPS)
+    )
+    failed_chunks = 0
     for chunk_idx, chunk in enumerate(chunks):
         compact_text = _format_chunk_text(chunk, peak_windows)
-        prompt = _build_analysis_prompt(compact_text, user_prompt, target_clips, allow_long_clip)
-        parsed = _query_ollama(prompt)
+        prompt = _build_analysis_prompt(compact_text, user_prompt, per_chunk_target, allow_long_clip)
+        try:
+            parsed = _query_ollama(prompt)
+        except ValueError as exc:
+            failed_chunks += 1
+            print(
+                f"Warning: chunk {chunk_idx + 1}/{total_chunks} skipped after invalid JSON: {exc}",
+                file=sys.stderr,
+            )
+            parsed = None
 
         if on_progress is not None:
             on_progress(chunk_idx + 1, total_chunks)
+
+        if parsed is None:
+            continue
 
         chunk_start = chunk[0]["start"]
         chunk_end = chunk[-1]["end"]
@@ -485,6 +512,9 @@ def analyze_transcript(
                 or (not is_last and item["end"] >= chunk_end - _BOUNDARY_EPS)
             )
             all_candidates.append(item)
+
+    if chunks and failed_chunks == total_chunks:
+        raise ValueError(f"Ollama returned invalid JSON for all {total_chunks} chunk(s)")
 
     if user_prompt:
         valid_clips = [c for c in all_candidates if c["start"] < c["end"]]

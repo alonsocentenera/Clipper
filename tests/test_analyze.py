@@ -605,3 +605,83 @@ class TestChunkedAnalysis:
         assert len(clips) == 1
         assert clips[0]["start"] == pytest.approx(799.75)
         assert clips[0]["end"] == pytest.approx(830.45)
+
+
+# ---------------------------------------------------------------------------
+# Chunked analysis: per-chunk limits and partial failures
+# ---------------------------------------------------------------------------
+
+class TestChunkedResilience:
+    def _write_project(self, tmp_path: Path) -> tuple[Path, Path, Path]:
+        segments = _make_segments(400)
+        transcript_path = tmp_path / "transcript.json"
+        words_path = tmp_path / "words.json"
+        transcript_path.write_text(json.dumps(segments), encoding="utf-8")
+        words_path.write_text("[]", encoding="utf-8")
+        audio_path = tmp_path / "audio.m4a"
+        audio_path.write_bytes(b"")
+        return transcript_path, words_path, audio_path
+
+    def test_multi_chunk_prompts_request_few_clips_and_set_num_predict(self, tmp_path: Path) -> None:
+        transcript_path, words_path, audio_path = self._write_project(tmp_path)
+        chunks = _chunk_transcript(_make_segments(400))
+        assert len(chunks) > 1
+
+        good_response = json.dumps(_make_valid_ollama_response()).encode()
+        captured_bodies: list[dict] = []
+
+        def _capture(req, timeout=None):
+            captured_bodies.append(json.loads(req.data.decode("utf-8")))
+            return _fake_urlopen([good_response])(req, timeout=timeout)
+
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch("src.analyze.urllib.request.urlopen", side_effect=_capture),
+        ):
+            analyze_transcript(transcript_path, words_path, audio_path, tmp_path, force=True)
+
+        assert len(captured_bodies) == len(chunks)
+        for body in captured_bodies:
+            assert body["options"]["num_predict"] == 2048
+            prompt = body["messages"][0]["content"]
+            assert "exactamente 3 clips" in prompt
+            assert "una sola frase corta" in prompt
+
+    def test_single_failing_chunk_does_not_abort_analysis(self, tmp_path: Path, capsys) -> None:
+        transcript_path, words_path, audio_path = self._write_project(tmp_path)
+        chunks = _chunk_transcript(_make_segments(400))
+        assert len(chunks) > 2
+
+        bad_response = json.dumps({"message": {"content": "{{{bad"}}).encode()
+        good_response = json.dumps(_make_valid_ollama_response()).encode()
+        # First chunk exhausts both attempts, the remaining chunks answer once each.
+        responses = [bad_response, bad_response] + [good_response] * (len(chunks) - 1)
+
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch("src.analyze.urllib.request.urlopen", side_effect=_fake_urlopen(responses)),
+        ):
+            clips_path = analyze_transcript(
+                transcript_path, words_path, audio_path, tmp_path, force=True
+            )
+
+        clips = json.loads(clips_path.read_text(encoding="utf-8"))
+        assert len(clips) == 1
+        assert "skipped after invalid JSON" in capsys.readouterr().err
+
+    def test_multi_chunk_raises_when_every_chunk_fails(self, tmp_path: Path) -> None:
+        transcript_path, words_path, audio_path = self._write_project(tmp_path)
+        chunks = _chunk_transcript(_make_segments(400))
+
+        bad_response = json.dumps({"message": {"content": "{{{bad"}}).encode()
+
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch(
+                "src.analyze.urllib.request.urlopen",
+                side_effect=_fake_urlopen([bad_response] * (2 * len(chunks))),
+            ),
+            pytest.raises(ValueError, match="invalid JSON"),
+        ):
+            analyze_transcript(transcript_path, words_path, audio_path, tmp_path, force=True)
+
