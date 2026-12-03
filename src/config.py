@@ -10,7 +10,7 @@ WHISPER_COMPUTE_TYPE = "float16"
 
 # Ollama local
 OLLAMA_URL = "http://localhost:11434/api/chat"
-OLLAMA_MODEL = "gemma3:27b"
+OLLAMA_MODEL = "qwen3.5-clips:latest"
 # Keep the model small enough to fit comfortably in 16 GB VRAM
 OLLAMA_NUM_CTX = 8192
 OLLAMA_TEMPERATURE = 0.2

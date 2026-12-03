@@ -385,6 +385,7 @@ def _query_ollama(prompt: str) -> ClipSelection:
         "model": OLLAMA_MODEL,
         "messages": [{"role": "user", "content": prompt}],
         "stream": False,
+        "think": False,
         "format": ClipSelection.model_json_schema(),
         "options": {
             "num_ctx": OLLAMA_NUM_CTX,
@@ -396,6 +397,7 @@ def _query_ollama(prompt: str) -> ClipSelection:
     }
 
     last_exc: Exception | None = None
+    last_content = ""
     for _attempt in range(_MAX_ATTEMPTS):
         req = urllib.request.Request(
             OLLAMA_URL,
@@ -406,11 +408,19 @@ def _query_ollama(prompt: str) -> ClipSelection:
         try:
             with urllib.request.urlopen(req, timeout=300) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            return ClipSelection.model_validate_json(data["message"]["content"])
+            last_content = data["message"]["content"]
+            return ClipSelection.model_validate_json(last_content)
         except (json.JSONDecodeError, ValidationError) as exc:
             last_exc = exc
 
-    raise ValueError(f"Ollama returned invalid JSON after {_MAX_ATTEMPTS} attempts") from last_exc
+    exc_summary = f"{type(last_exc).__name__}: {last_exc}" if last_exc else "no exception captured"
+    first = last_content[:200]
+    last = last_content[-200:]
+    raise ValueError(
+        f"Ollama returned invalid JSON after {_MAX_ATTEMPTS} attempts "
+        f"({exc_summary}). Raw response first 200 chars: {first!r} | "
+        f"last 200 chars: {last!r}"
+    ) from last_exc
 
 
 def analyze_transcript(

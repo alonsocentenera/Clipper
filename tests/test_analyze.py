@@ -322,6 +322,24 @@ def _fake_urlopen(responses: list[bytes]):
     return _side_effect
 
 
+def test_query_ollama_disables_thinking(tmp_path: Path) -> None:
+    """Reasoning models must receive think=False so JSON lands in message.content."""
+    from src.analyze import _query_ollama
+
+    good_response = json.dumps(_make_valid_ollama_response()).encode()
+    captured_bodies: list[dict] = []
+
+    def _capture(req, timeout=None):
+        captured_bodies.append(json.loads(req.data.decode("utf-8")))
+        return _fake_urlopen([good_response])(req, timeout=timeout)
+
+    with patch("src.analyze.urllib.request.urlopen", side_effect=_capture):
+        _query_ollama("prompt")
+
+    assert len(captured_bodies) == 1
+    assert captured_bodies[0]["think"] is False
+
+
 class TestOllamaRetry:
     """Verify that analyze_transcript retries on bad JSON and succeeds on second attempt."""
 
@@ -642,6 +660,7 @@ class TestChunkedResilience:
 
         assert len(captured_bodies) == len(chunks)
         for body in captured_bodies:
+            assert body["think"] is False
             assert body["options"]["num_predict"] == 2048
             prompt = body["messages"][0]["content"]
             assert "exactamente 3 clips" in prompt
