@@ -8,9 +8,10 @@
 ## What it does
 
 Clipper takes a YouTube URL or a local video file and produces short vertical clips
-ready to publish. It downloads the source, transcribes it with a local Whisper model,
-uses a local LLM to select the best moments, and renders each clip to 9:16 with
-word-by-word animated subtitles — entirely offline.
+ready to publish. It ingests the source (downloading it only when it is a URL),
+transcribes it with a local Whisper model, uses a local LLM to select the best
+moments, and renders each clip to 9:16 with word-by-word animated subtitles —
+entirely offline.
 
 ---
 
@@ -19,7 +20,7 @@ word-by-word animated subtitles — entirely offline.
 ```mermaid
 flowchart TD
     A["🌐 Source\n(YouTube URL or local .mp4)"]
-    B["1 · download\nyt-dlp → video.mp4\nFFmpeg → audio.m4a"]
+    B["1 · download\nyt-dlp → video.mp4\nlocal file used in place\nFFmpeg → audio.m4a"]
     C["2 · transcribe\nfaster-whisper (CUDA / float16)\n→ transcript.json + words.json"]
     D["3 · analyze\nRMS peak detection (FFmpeg + NumPy)\nClip selection (Ollama gemma3:27b)\n→ clips.json"]
     E["4 · render\nWebcam detection (OpenCV)\nWord-level .ass subtitles\nFFmpeg NVENC h264_nvenc\n→ clips/clip_01.mp4 …"]
@@ -28,8 +29,8 @@ flowchart TD
 ```
 
 Each stage is **idempotent**: if its output artifact already exists
-(`video.mp4`, `audio.m4a`, `clips.json` …) the stage is skipped automatically
-on the next run, letting you resume from any point.
+(`audio.m4a`, `transcript.json`, `clips.json` …) the stage is skipped
+automatically on the next run, letting you resume from any point.
 
 ---
 
@@ -122,9 +123,28 @@ python -m src.pipeline /path/to/video.mp4
 |---|---|---|---|
 | `source` | URL or file path | _(required)_ | YouTube URL or local `.mp4` file |
 | `--layout` | `auto` `split` `standard` | `auto` | Vertical composition mode |
-| `-p`, `--prompt` | text | `None` | Extract a specific clip by topic, word/timestamp anchor, or explicit time range (automatically forces re-analysis) |
+| `-p`, `--prompt` | text | `None` | Extract a specific clip by topic, word/timestamp anchor, or explicit time range (automatically forces re-analysis; topic results are capped at 120 s) |
 | `--force-analyze` | — | off | Re-run Ollama even if `clips.json` already exists |
 | `--only-render` | — | off | Skip download, transcription, and analysis; reuse existing `clips.json` and `words.json` |
+| `--json-progress` | — | off | Emit machine-readable progress as JSON Lines on stdout for GUI integrations |
+
+### `--json-progress`
+
+With `--json-progress` every line written to **stdout** is a self-contained JSON
+object. Human-readable logs go to **stderr**, and yt-dlp's stdout is redirected
+there too, so the stream is safe to parse line by line from another process.
+
+```json
+{"stage": "analyze", "status": "progress", "percent": 50, "message": "Analyzed chunk 2/4", "data": {"current_chunk": 2, "total_chunks": 4}}
+```
+
+| Field | Description |
+|---|---|
+| `stage` | `download`, `transcribe`, `analyze`, `render`, `done`, or the failing stage |
+| `status` | `started`, `progress`, `completed`, or `error` |
+| `percent` | Overall progress for the stage, clamped to `0–100` |
+| `message` | Human-readable description of the event |
+| `data` | Stage-specific payload (e.g. `current_chunk` / `total_chunks`, `current_clip` / `total_clips`, final `clips` list) |
 
 ### `--layout` modes
 
@@ -199,6 +219,10 @@ python -m src.pipeline "https://youtu.be/dQw4w9WgXcQ" --only-render --layout spl
 
 ### Local file with standard layout
 
+Local files are analysed in place — the source video is never copied into
+`proyectos/`, only the extracted audio and the generated artifacts are written
+there.
+
 **Linux:**
 ```bash
 python -m src.pipeline /home/user/videos/stream.mp4 --layout standard
@@ -231,6 +255,22 @@ python -m src.pipeline "https://youtu.be/dQw4w9WgXcQ" -p "desde la palabra X del
 .\.venv\Scripts\python.exe -m src.pipeline "C:\Videos\stream.mp4" -p "toda la conversación de macarrones"
 ```
 
+In topic/word mode the LLM may occasionally hallucinate very long ranges; any
+result longer than **120 s** is discarded before rendering. Explicit time
+ranges (`"0:00 al 0:13"`) bypass Ollama entirely and are not capped.
+
+### Progress output for GUI integrations (`--json-progress`)
+
+**Linux:**
+```bash
+python -m src.pipeline "https://youtu.be/dQw4w9WgXcQ" --json-progress
+```
+
+**Windows:**
+```powershell
+.\.venv\Scripts\python.exe -m src.pipeline "https://youtu.be/dQw4w9WgXcQ" --json-progress
+```
+
 ---
 
 ## Module breakdown (`src/`)
@@ -257,7 +297,7 @@ Single source of truth for every tunable constant:
 | `WHISPER_DEVICE` | `cuda` | Inference backend |
 | `WHISPER_COMPUTE_TYPE` | `float16` | Compute precision |
 | `OLLAMA_MODEL` | `gemma3:27b` | Local LLM for clip selection |
-| `OLLAMA_NUM_CTX` | `16384` | Context window (tokens) |
+| `OLLAMA_NUM_CTX` | `8192` | Context window (tokens) |
 | `OLLAMA_TEMPERATURE` | `0.2` | Sampling temperature (low = deterministic) |
 | `OUT_WIDTH / OUT_HEIGHT` | `1080 × 1920` | Vertical 9:16 canvas |
 | `NVENC_CODEC` | `h264_nvenc` | GPU video encoder |
@@ -269,11 +309,14 @@ Single source of truth for every tunable constant:
 
 - **YouTube URL:** calls `yt-dlp` to fetch the best video ≤ 1080p as MP4,
   then extracts audio to `audio.m4a` via FFmpeg stream copy (no re-encode).
-- **Local file:** copies the file into the project directory and extracts audio
-  the same way.
+- **Local file:** used **in place** — the original path is returned as the video
+  source and nothing is copied into `proyectos/`. Only the audio track is
+  extracted to `audio.m4a`.
 - Project ID comes from the YouTube video ID (`dQw4w9WgXcQ`) or a deterministic
-  hash for local files (`local_<stem>_<sha1[:8]>`).
-- **Idempotent:** skips download if `video.mp4` already exists.
+  hash for local files (`local_<stem>_<sha1[:8]>`, computed from the absolute
+  path).
+- **Idempotent:** skips the download if `video.mp4` already exists (URLs) and
+  the audio extraction if `audio.m4a` already exists.
 
 ### `transcribe.py` — ASR transcription
 
@@ -289,17 +332,33 @@ Two phases running together:
 1. **Audio RMS peak detection:** downsamples the audio to 8 kHz mono with
    FFmpeg, computes RMS energy over 5-second windows with NumPy, and
    identifies the top 10 highest-energy windows. These timestamps are
-   annotated as `[High energy / laughter]` in the transcript sent to the LLM.
+   annotated as `[Energía alta en voz/risas]` in the transcript sent to the LLM.
 
 2. **Ollama clip selection (`gemma3:27b`):** sends the annotated transcript to
    the LLM asking for viral clips of 30–55 seconds each with a clear setup and
    payoff. The response is validated with Pydantic (`ClipSelection`).
 
+   **Chunking (long videos):** a single request would exceed `num_ctx` (8192),
+   so the transcript is split into overlapping chunks:
+   - Target size: **14 min** or **14 000 characters** per chunk (whichever hits
+     first).
+   - **150 s of overlap** between consecutive chunks, so no clip is lost at a
+     seam.
+   - Cuts are placed at the **largest silence gap** among the last 10 segments,
+     so a chunk never starts or ends mid-segment.
+
+   Each chunk is queried independently; clips that touch a chunk boundary are
+   flagged and lose priority over complete clips during deduplication, which
+   also removes the duplicates produced by the overlap.
+
    Filters applied to the LLM response:
    - `is_self_contained == True`
    - `viral_score >= 7`
    - Duration ≥ 15 s
-   - Overlap deduplication (> 30% of the shorter clip's duration)
+   - Overlap deduplication (> 30% of the shorter clip's duration, preferring
+     higher score then non-boundary clips)
+   - In `--prompt` mode: clips longer than **120 s** are discarded (anti-
+     hallucination safety cap, skipped for explicit time ranges)
 
    Timestamps are anchored to real words in `words.json` and snapped to
    natural pause or sentence boundaries (`_snap_to_sentence_boundary`).
@@ -327,7 +386,7 @@ Two phases running together:
 
 Two steps per clip:
 
-1. **`.ass` subtitle generation:**
+1. **`.ass` subtitle generation** (written to `proyectos/<ID>/subtitles/`):
    - Words are grouped in chunks of three.
    - The active word is highlighted in **electric yellow** (`&H0000FFFF&`) at
      115% scale; the others stay white.
@@ -346,8 +405,10 @@ Two steps per clip:
 
 ### `pipeline.py` — CLI entry point
 
-Orchestrates all four stages and exposes the `--layout`, `--force-analyze`,
-and `--only-render` flags. Final clips are written to `proyectos/<ID>/clips/`.
+Orchestrates all four stages and exposes the `--layout`, `--prompt`,
+`--force-analyze`, `--only-render`, and `--json-progress` flags. Final clips are
+written to `proyectos/<ID>/clips/` and their subtitles to
+`proyectos/<ID>/subtitles/`.
 
 ---
 
@@ -356,22 +417,24 @@ and `--only-render` flags. Final clips are written to `proyectos/<ID>/clips/`.
 ```
 proyectos/
 └── <video-id>/              ← YouTube video ID or local_<stem>_<hash>
-    ├── video.mp4            ← Downloaded or copied source video
+    ├── video.mp4            ← Downloaded source (YouTube only; local files stay in place)
     ├── audio.m4a            ← Extracted audio (stream copy)
     ├── transcript.json      ← Transcription segments
     ├── words.json           ← Word-level timestamps
     ├── clips.json           ← LLM-selected clips
+    ├── subtitles/
+    │   ├── clip_01.ass      ← Subtitle file for clip 1
+    │   └── clip_02.ass
     └── clips/
-        ├── clip_01.ass      ← Subtitle file for clip 1
         ├── clip_01.mp4      ← Rendered vertical clip
-        ├── clip_02.ass
-        ├── clip_02.mp4
-        └── …
+        └── clip_02.mp4
 ```
 
 > [!NOTE]
-> `proyectos/` is excluded from version control. The cached artifacts let you
-> resume the pipeline from any stage without re-downloading or re-transcribing.
+> For local sources there is no `video.mp4` inside the project directory — the
+> original file is read directly from its own path. `proyectos/` is excluded
+> from version control. The cached artifacts let you resume the pipeline from
+> any stage without re-downloading or re-transcribing.
 
 ---
 
@@ -410,9 +473,9 @@ python -m py_compile src/config.py src/download.py src/transcribe.py \
 
 | Test file | Covers |
 |---|---|
-| `test_download.py` | `extract_video_id`, local project ID, file ingestion |
+| `test_download.py` | `extract_video_id`, local project ID, in-place file ingestion |
 | `test_analyze.py` | Ollama retry logic, failure after all attempts exhausted |
-| `test_pipeline.py` | `--only-render`: skip transcription/analysis, missing artifact errors |
+| `test_pipeline.py` | `--only-render`, `--prompt`, `--json-progress`, chunk progress ordering |
 | `test_render.py` | `.ass` generation, subtitle path handling |
 | `test_vision.py` | Webcam detection logic |
 
@@ -449,7 +512,7 @@ NVENC_CQ     = "19"   # 0 = lossless, 51 = worst quality
 ## Suggested commit
 
 ```
-docs: add comprehensive English README with pipeline architecture and CLI usage
+docs: document in-place local ingestion, subtitles dir, chunking and --json-progress
 ```
 
 ---
