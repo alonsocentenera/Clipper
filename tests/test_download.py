@@ -10,6 +10,14 @@ import pytest
 from src.download import extract_video_id, _local_project_id, download_media
 
 
+def _write_audio_side_effect(size: int = 2048):
+    def side_effect(cmd, **kwargs):
+        Path(cmd[-1]).write_bytes(b"x" * size)
+        return MagicMock(returncode=0)
+
+    return side_effect
+
+
 # ---------------------------------------------------------------------------
 # extract_video_id  (backward-compatibility)
 # ---------------------------------------------------------------------------
@@ -81,7 +89,7 @@ class TestLocalIngestion:
             patch("src.download.PROJECTS_DIR", projects_root),
             patch("src.download.subprocess.run") as mock_run,
         ):
-            mock_run.return_value = MagicMock(returncode=0)
+            mock_run.side_effect = _write_audio_side_effect()
             project_dir, video_path, audio_path = download_media(str(src))
 
         assert video_path == src.resolve()
@@ -100,7 +108,7 @@ class TestLocalIngestion:
             patch("src.download.PROJECTS_DIR", projects_root),
             patch("src.download.subprocess.run") as mock_run,
         ):
-            mock_run.return_value = MagicMock(returncode=0)
+            mock_run.side_effect = _write_audio_side_effect()
             _, video_path, _ = download_media("source.mp4")
 
         assert video_path == src.resolve()
@@ -115,7 +123,7 @@ class TestLocalIngestion:
             patch("src.download.PROJECTS_DIR", projects_root),
             patch("src.download.subprocess.run") as mock_run,
         ):
-            mock_run.return_value = MagicMock(returncode=0)
+            mock_run.side_effect = _write_audio_side_effect()
             project_dir, _, audio_path = download_media(str(src))
 
         ffmpeg_calls = [c for c in mock_run.call_args_list if "ffmpeg" in str(c)]
@@ -132,7 +140,7 @@ class TestLocalIngestion:
         projects_root = tmp_path / "proyectos"
         project_dir = projects_root / _local_project_id(src)
         project_dir.mkdir(parents=True)
-        (project_dir / "audio.m4a").write_bytes(b"fake-audio")
+        (project_dir / "audio.m4a").write_bytes(b"x" * 2048)
 
         with (
             patch("src.download.PROJECTS_DIR", projects_root),
@@ -143,6 +151,80 @@ class TestLocalIngestion:
         mock_run.assert_not_called()
         assert video_path == src.resolve()
         assert audio_path == project_dir / "audio.m4a"
+
+
+# ---------------------------------------------------------------------------
+# download_media – local audio extraction fallbacks
+# ---------------------------------------------------------------------------
+
+class TestLocalAudioFallback:
+    def test_empty_cached_audio_triggers_reextraction(self, tmp_path: Path) -> None:
+        src = tmp_path / "source.mkv"
+        src.write_bytes(b"fake-video-data")
+
+        projects_root = tmp_path / "proyectos"
+        project_dir = projects_root / _local_project_id(src)
+        project_dir.mkdir(parents=True)
+        audio_path = project_dir / "audio.m4a"
+        audio_path.write_bytes(b"")
+
+        with (
+            patch("src.download.PROJECTS_DIR", projects_root),
+            patch("src.download.subprocess.run") as mock_run,
+        ):
+            mock_run.side_effect = _write_audio_side_effect()
+            _, _, returned_audio = download_media(str(src))
+
+        assert mock_run.called
+        assert "copy" in mock_run.call_args.args[0]
+        assert returned_audio.stat().st_size >= 1024
+
+    def test_empty_copy_output_triggers_aac_fallback(self, tmp_path: Path) -> None:
+        src = tmp_path / "source.mkv"
+        src.write_bytes(b"fake-video-data")
+
+        projects_root = tmp_path / "proyectos"
+
+        def side_effect(cmd, **kwargs):
+            output = Path(cmd[-1])
+            output.write_bytes(b"" if "copy" in cmd else b"x" * 2048)
+            return MagicMock(returncode=0)
+
+        with (
+            patch("src.download.PROJECTS_DIR", projects_root),
+            patch("src.download.subprocess.run") as mock_run,
+        ):
+            mock_run.side_effect = side_effect
+            _, _, audio_path = download_media(str(src))
+
+        ffmpeg_calls = [c for c in mock_run.call_args_list if "ffmpeg" in c.args[0]]
+        assert len(ffmpeg_calls) == 2
+        assert "copy" in ffmpeg_calls[0].args[0]
+        fallback_cmd = ffmpeg_calls[1].args[0]
+        assert "aac" in fallback_cmd
+        assert "192k" in fallback_cmd
+        assert audio_path.stat().st_size >= 1024
+
+    def test_empty_after_fallback_raises_runtime_error(self, tmp_path: Path) -> None:
+        src = tmp_path / "source.mkv"
+        src.write_bytes(b"fake-video-data")
+
+        projects_root = tmp_path / "proyectos"
+        audio_path = projects_root / _local_project_id(src) / "audio.m4a"
+
+        def side_effect(cmd, **kwargs):
+            Path(cmd[-1]).write_bytes(b"")
+            return MagicMock(returncode=0)
+
+        with (
+            patch("src.download.PROJECTS_DIR", projects_root),
+            patch("src.download.subprocess.run") as mock_run,
+        ):
+            mock_run.side_effect = side_effect
+            with pytest.raises(RuntimeError, match="No audio could be extracted"):
+                download_media(str(src))
+
+        assert not audio_path.exists()
 
 
 # ---------------------------------------------------------------------------
