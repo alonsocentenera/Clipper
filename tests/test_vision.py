@@ -183,3 +183,104 @@ def test_detect_streamer_webcam_stays_within_odd_frame_bounds(install_fake_visio
     assert box.x >= 0 and box.y >= 0
     assert box.x + box.w <= 801
     assert box.y + box.h <= 801
+
+
+def test_detect_streamer_webcam_returns_none_when_cascade_empty(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cap = _FakeCapture(_frames(), 800, 800)
+    released = False
+
+    def _mark_release() -> None:
+        nonlocal released
+        released = True
+
+    cap.release = _mark_release  # type: ignore[method-assign]
+    fake_cv2 = _FakeCv2([], 800, 800)
+    fake_cv2.VideoCapture = lambda _: cap
+
+    class _EmptyCascade:
+        def empty(self) -> bool:
+            return True
+
+    monkeypatch.setattr(vision, "cv2", fake_cv2)
+    monkeypatch.setattr(vision, "_load_face_cascade", lambda: _EmptyCascade())
+
+    assert detect_streamer_webcam("video.mp4", 0.0, 30.0) is None
+    assert released
+    assert "failed to load" in capsys.readouterr().err
+
+
+def test_detect_streamer_webcam_releases_capture_on_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cap = _FakeCapture(_frames(), 800, 800)
+    released = False
+
+    def _mark_release() -> None:
+        nonlocal released
+        released = True
+
+    cap.release = _mark_release  # type: ignore[method-assign]
+    fake_cv2 = _FakeCv2([], 800, 800)
+    fake_cv2.VideoCapture = lambda _: cap
+
+    class _BoomCascade:
+        def detectMultiScale(self, *args: object, **kwargs: object) -> list:
+            raise RuntimeError("opencv error")
+
+    monkeypatch.setattr(vision, "cv2", fake_cv2)
+    monkeypatch.setattr(vision, "_load_face_cascade", lambda: _BoomCascade())
+
+    with pytest.raises(RuntimeError, match="opencv error"):
+        detect_streamer_webcam("video.mp4", 0.0, 30.0)
+    assert released
+
+
+def test_detect_streamer_webcam_tolerates_single_fullscreen_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    frames = []
+    for offset in range(7):
+        frame = np.zeros((800, 800, 3), dtype=np.uint8)
+        frame[150:190, 70 + offset * 10 : 90 + offset * 10] = 255
+        frames.append(frame)
+
+    call_idx = {"n": 0}
+
+    class _MixedCascade:
+        def detectMultiScale(self, *args: object, **kwargs: object) -> list[tuple[int, int, int, int]]:
+            idx = call_idx["n"]
+            call_idx["n"] += 1
+            if idx == 2:
+                return [(350, 300, 80, 100)]  # single stray full-screen frame
+            return [(60, 60, 140, 160)]
+
+    monkeypatch.setattr(vision, "cv2", _FakeCv2(frames, 800, 800))
+    monkeypatch.setattr(vision, "_load_face_cascade", lambda: _MixedCascade())
+
+    assert detect_streamer_webcam("video.mp4", 0.0, 30.0) is not None
+
+
+def test_detect_streamer_webcam_reuses_external_capture_without_releasing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    frames = []
+    for offset in range(7):
+        frame = np.zeros((800, 800, 3), dtype=np.uint8)
+        frame[150:190, 70 + offset * 10 : 90 + offset * 10] = 255
+        frames.append(frame)
+    cap = _FakeCapture(frames, 800, 800)
+    released = False
+
+    def _mark_release() -> None:
+        nonlocal released
+        released = True
+
+    cap.release = _mark_release  # type: ignore[method-assign]
+    monkeypatch.setattr(vision, "cv2", _FakeCv2([], 800, 800))
+    monkeypatch.setattr(vision, "_load_face_cascade", lambda: _FakeCascade([(60, 60, 140, 160)]))
+
+    box = detect_streamer_webcam("video.mp4", 0.0, 30.0, cap=cap)
+    assert box is not None
+    assert not released

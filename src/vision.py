@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
 from pathlib import Path
+import sys
 import cv2
 import numpy as np
 
@@ -31,6 +33,7 @@ _PIP_MIN_WIDTH_RATIO = 0.04
 _PIP_MAX_WIDTH_RATIO = 0.22
 _PIP_EDGE_ZONE_RATIO = 0.25
 _MIN_DETECTIONS = 3
+_MIN_FULLSCREEN_VETO_FRAMES = 3
 _MOTION_CROP_SIZE = (64, 64)
 # Haar boxes are stable on posters; real webcam faces move more than this.
 _STATIC_MOTION_THRESHOLD = 2.5
@@ -44,6 +47,7 @@ def _even_coord(value: int) -> int:
     return max(0, (int(value) // 2) * 2)
 
 
+@functools.lru_cache(maxsize=1)
 def _load_face_cascade() -> cv2.CascadeClassifier:
     cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
     return cv2.CascadeClassifier(cascade_path)
@@ -100,48 +104,65 @@ def detect_streamer_webcam(
     end_sec: float,
     samples: int = 7,
     target_aspect: float = 1080 / 960,
+    cap: cv2.VideoCapture | None = None,
 ) -> WebcamBox | None:
-    cap = cv2.VideoCapture(str(video_path))
+    owns_cap = cap is None
+    if cap is None:
+        cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
+        if owns_cap:
+            cap.release()
         return None
 
-    vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    if vid_w < 2 or vid_h < 2:
-        cap.release()
-        return None
+    try:
+        vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if vid_w < 2 or vid_h < 2:
+            return None
 
-    face_cascade = _load_face_cascade()
+        face_cascade = _load_face_cascade()
+        if getattr(face_cascade, "empty", lambda: False)():
+            print(
+                "Warning: OpenCV Haar face cascade failed to load; disabling webcam detection.",
+                file=sys.stderr,
+            )
+            return None
 
-    timestamps = np.linspace(start_sec + 0.5, max(start_sec + 0.6, end_sec - 0.5), samples)
-    detections: list[_FaceSample] = []
-    sampled_frames: list[np.ndarray] = []
+        timestamps = np.linspace(start_sec + 0.5, max(start_sec + 0.6, end_sec - 0.5), samples)
+        detections: list[_FaceSample] = []
+        sampled_frames: list[np.ndarray] = []
+        fullscreen_frames = 0
 
-    for ts in timestamps:
-        cap.set(cv2.CAP_PROP_POS_MSEC, float(ts) * 1000.0)
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            continue
+        for ts in timestamps:
+            cap.set(cv2.CAP_PROP_POS_MSEC, float(ts) * 1000.0)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
 
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        frame_idx = len(sampled_frames)
-        sampled_frames.append(gray)
-        faces = face_cascade.detectMultiScale(
-            gray,
-            scaleFactor=1.15,
-            minNeighbors=5,
-            minSize=(int(vid_w * 0.035), int(vid_h * 0.05)),
-        )
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            frame_idx = len(sampled_frames)
+            sampled_frames.append(gray)
+            faces = face_cascade.detectMultiScale(
+                gray,
+                scaleFactor=1.15,
+                minNeighbors=5,
+                minSize=(int(vid_w * 0.035), int(vid_h * 0.05)),
+            )
 
-        for (fx, fy, fw, fh) in faces:
-            fx, fy, fw, fh = int(fx), int(fy), int(fw), int(fh)
-            if _is_full_screen_face(fx, fy, fw, fh, vid_w, vid_h):
-                cap.release()
-                return None
-            if _is_pip_candidate(fx, fy, fw, fh, vid_w, vid_h):
-                detections.append(_FaceSample(frame_idx, fx, fy, fw, fh))
-
-    cap.release()
+            frame_has_fullscreen = False
+            for (fx, fy, fw, fh) in faces:
+                fx, fy, fw, fh = int(fx), int(fy), int(fw), int(fh)
+                if _is_full_screen_face(fx, fy, fw, fh, vid_w, vid_h):
+                    frame_has_fullscreen = True
+                elif _is_pip_candidate(fx, fy, fw, fh, vid_w, vid_h):
+                    detections.append(_FaceSample(frame_idx, fx, fy, fw, fh))
+            if frame_has_fullscreen:
+                fullscreen_frames += 1
+                if fullscreen_frames >= _MIN_FULLSCREEN_VETO_FRAMES:
+                    return None
+    finally:
+        if owns_cap:
+            cap.release()
     if len(detections) < _MIN_DETECTIONS:
         return None
 

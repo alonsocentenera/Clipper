@@ -1,4 +1,5 @@
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -10,7 +11,9 @@ from src.render import (
     _escape_ass_path,
     _escape_ass_text,
     _fmt_ass_time,
+    _group_subtitle_words,
     _subtitle_path,
+    render_clip,
 )
 from src.vision import WebcamBox
 
@@ -147,9 +150,11 @@ def test_build_ass_keeps_event_exactly_at_min_duration(tmp_path: Path) -> None:
 def test_build_filter_complex_blurred_background(tmp_path: Path) -> None:
     graph = _build_filter_complex(tmp_path / "subs.ass", None)
 
-    assert f"scale={OUT_WIDTH}:{OUT_HEIGHT}:force_original_aspect_ratio=increase" in graph
-    assert f"crop={OUT_WIDTH}:{OUT_HEIGHT}" in graph
-    assert "gblur=sigma=25" in graph
+    assert "setpts=PTS-STARTPTS" in graph
+    assert "scale=270:480:force_original_aspect_ratio=increase" in graph
+    assert "crop=270:480" in graph
+    assert "gblur=sigma=6" in graph
+    assert f"scale={OUT_WIDTH}:{OUT_HEIGHT}:flags=bilinear[bg]" in graph
     assert f"scale={OUT_WIDTH}:{OUT_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2" in graph
     assert "overlay=(W-w)/2:(H-h)/2" in graph
     assert graph.endswith("[outv]")
@@ -175,3 +180,99 @@ def test_build_filter_complex_embeds_escaped_ass_path(tmp_path: Path) -> None:
 
     for box in (None, WebcamBox(x=0, y=0, w=320, h=180)):
         assert f"ass='{escaped}'" in _build_filter_complex(ass_path, box)
+
+
+def test_build_ass_prevents_overlapping_dialogue_intervals(tmp_path: Path) -> None:
+    words = [
+        {"word": "uno", "start": 0.0, "end": 0.9},
+        {"word": "dos", "start": 0.5, "end": 1.4},
+        {"word": "tres", "start": 1.1, "end": 1.8},
+    ]
+    ass_path = _subtitle_path(tmp_path, 1)
+
+    _build_ass(words, 0.0, 3.0, ass_path)
+
+    events = _read_dialogue_events(ass_path)
+    assert len(events) == 3
+    for (_, prev_end), (next_start, _) in zip(events, events[1:]):
+        assert prev_end <= next_start
+
+
+def test_group_subtitle_words_splits_on_pause_sentence_end_and_char_limit() -> None:
+    words = [
+        {"word": "Hola.", "start": 0.0, "end": 0.4},
+        {"word": "Siguiente", "start": 0.45, "end": 0.8},
+        {"word": "pausa", "start": 1.6, "end": 2.0},
+        {"word": "superlargapalabra1", "start": 2.1, "end": 2.5},
+        {"word": "superlargapalabra2", "start": 2.55, "end": 3.0},
+    ]
+    groups = _group_subtitle_words(words)
+    assert [[w["word"] for w in g] for g in groups] == [
+        ["Hola."],
+        ["Siguiente"],
+        ["pausa", "superlargapalabra1"],
+        ["superlargapalabra2"],
+    ]
+
+
+def test_build_ass_bridges_short_middle_word_without_flicker(tmp_path: Path) -> None:
+    words = [
+        {"word": "uno", "start": 0.0, "end": 0.4},
+        {"word": "y", "start": 0.42, "end": 0.50},
+        {"word": "dos", "start": 0.55, "end": 1.0},
+    ]
+    ass_path = _subtitle_path(tmp_path, 1)
+
+    _build_ass(words, 0.0, 2.0, ass_path)
+
+    assert _read_dialogue_events(ass_path) == [(0.0, 0.55), (0.55, 1.0)]
+
+
+def test_render_clip_command_flags_margin_and_atomic_output(tmp_path: Path) -> None:
+    video_path = tmp_path / "source.mp4"
+    video_path.write_bytes(b"fake")
+    ass_path = _subtitle_path(tmp_path, 1)
+    out_path = tmp_path / "clips" / "clip_01.mp4"
+    words = [{"word": "hola", "start": 10.2, "end": 10.8}]
+
+    def _fake_run(cmd, **kwargs):
+        Path(cmd[-1]).write_bytes(b"rendered-mp4")
+
+    with (
+        patch("src.render.detect_streamer_webcam", return_value=WebcamBox(0, 0, 320, 240)),
+        patch("src.render.run_cancellable", side_effect=_fake_run) as mock_run,
+    ):
+        render_clip(video_path, ass_path, out_path, 10.0, 15.0, words, titulo="Test", layout="auto")
+
+    cmd = mock_run.call_args.args[0]
+    assert cmd.index("-ss") < cmd.index("-i") < cmd.index("-t")
+    assert "-hwaccel" in cmd and cmd[cmd.index("-hwaccel") + 1] == "cuda"
+    assert "-c:v" in cmd and cmd[cmd.index("-c:v") + 1] == "h264_nvenc"
+    assert "-rc" in cmd and cmd[cmd.index("-rc") + 1] == "vbr"
+    assert "-b:v" in cmd and cmd[cmd.index("-b:v") + 1] == "0"
+    assert "-map" in cmd and "0:a:0?" in cmd
+    assert "asetpts=PTS-STARTPTS," in cmd[cmd.index("-af") + 1]
+    assert out_path.read_bytes() == b"rendered-mp4"
+    assert not out_path.with_name("clip_01.tmp.mp4").exists()
+    assert ",910,1" in ass_path.read_text(encoding="utf-8")
+
+
+def test_render_clip_split_warns_when_no_webcam_detected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    video_path = tmp_path / "source.mp4"
+    video_path.write_bytes(b"fake")
+    ass_path = _subtitle_path(tmp_path, 1)
+    out_path = tmp_path / "clips" / "clip_01.mp4"
+
+    def _fake_run(cmd, **kwargs):
+        Path(cmd[-1]).write_bytes(b"rendered-mp4")
+
+    with (
+        patch("src.render.detect_streamer_webcam", return_value=None),
+        patch("src.render.run_cancellable", side_effect=_fake_run),
+    ):
+        render_clip(video_path, ass_path, out_path, 0.0, 5.0, [], layout="split")
+
+    assert "falling back to standard layout" in capsys.readouterr().err
+    assert ",340,1" in ass_path.read_text(encoding="utf-8")
