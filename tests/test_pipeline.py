@@ -207,6 +207,15 @@ class TestPromptFlag:
         _, kwargs = mock_analyze.call_args
         assert kwargs["force"] is False
         assert kwargs["user_prompt"] is None
+        assert kwargs["min_score"] == 7
+        assert kwargs["max_clips"] is None
+
+    def test_min_score_and_max_clips_flags_forwarded(self, tmp_path: Path) -> None:
+        mock_analyze = self._run_with_argv(tmp_path, ["--min-score", "8", "--max-clips", "4"])
+        mock_analyze.assert_called_once()
+        _, kwargs = mock_analyze.call_args
+        assert kwargs["min_score"] == 8
+        assert kwargs["max_clips"] == 4
 
 
 # ---------------------------------------------------------------------------
@@ -215,7 +224,8 @@ class TestPromptFlag:
 
 def _fake_analyze(clips_path: Path, total_chunks: int = 2):
     def _analyze(transcript_path, words_path, audio_path, project_dir,
-                 force=False, user_prompt=None, on_progress=None):
+                 force=False, user_prompt=None, on_progress=None,
+                 min_score=7, max_clips=None):
         if on_progress is not None:
             for chunk in range(1, total_chunks + 1):
                 on_progress(chunk, total_chunks)

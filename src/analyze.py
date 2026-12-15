@@ -9,7 +9,14 @@ from pathlib import Path
 import numpy as np
 from pydantic import BaseModel, Field, ValidationError
 
-from src.config import OLLAMA_MODEL, OLLAMA_NUM_CTX, OLLAMA_TEMPERATURE, OLLAMA_URL
+from src.config import (
+    DEFAULT_MAX_CLIPS,
+    DEFAULT_MIN_SCORE,
+    OLLAMA_MODEL,
+    OLLAMA_NUM_CTX,
+    OLLAMA_TEMPERATURE,
+    OLLAMA_URL,
+)
 
 # Silence gap thresholds and boundary padding constants (seconds)
 _SNAP_SILENCE_START = 0.35
@@ -334,7 +341,7 @@ def _format_chunk_text(segments: list[dict], peak_windows: set[int]) -> str:
 def _build_analysis_prompt(
     compact_text: str,
     user_prompt: str | None,
-    target_clips: int,
+    max_clips_per_chunk: int,
     allow_long_clip: bool,
 ) -> str:
     if user_prompt:
@@ -350,6 +357,7 @@ def _build_analysis_prompt(
             f"PETICIÓN DEL USUARIO: \"{user_prompt}\"\n\n"
             f"REGLAS ESTRICTAS:\n"
             f"- Ignora cualquier otro momento del vídeo que no corresponda a la petición del usuario.\n"
+            f"- Si ningún fragmento de esta transcripción corresponde a la petición, devuelve una lista vacía [].\n"
             f"- Si la petición menciona un tema o conversación (ej. 'toda la conversación de macarrones'), "
             f"incluye el intercambio completo desde que empieza el tema hasta que termina.\n"
             f"- Si la petición indica palabras o marcas de tiempo (ej. 'desde la palabra X del segundo 4 "
@@ -365,8 +373,12 @@ def _build_analysis_prompt(
 
     return (
         f"Eres un editor experto de TikTok y YouTube Shorts. Analiza esta transcripción y selecciona "
-        f"exactamente {target_clips} clips virales de entre 30 y 55 segundos cada uno.\n\n"
+        f"hasta {max_clips_per_chunk} clips virales de entre 30 y 55 segundos cada uno, SOLO si son "
+        f"momentos genuinamente potentes, autoconclusivos y de alta retención.\n\n"
         f"REGLAS ESTRICTAS:\n"
+        f"- Si este fragmento no tiene ningún momento genuinamente fuerte, autoconclusivo y de alta "
+        f"retención, devuelve una lista vacía [] (clips: []). NO fuerces ni inventes clips de relleno "
+        f"o flojos para alcanzar una cuota.\n"
         f"- Nunca selecciones groserías, gritos o risas aisladas sin el contexto completo que las provoca.\n"
         f"- La etiqueta [Energía alta en voz/risas] indica el CLÍMAX o REMATE del momento, no el inicio. "
         f"El campo 'start' debe retroceder 10-25 segundos antes para incluir la pregunta, premisa o contexto.\n"
@@ -431,6 +443,8 @@ def analyze_transcript(
     force: bool = False,
     user_prompt: str | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    min_score: int = DEFAULT_MIN_SCORE,
+    max_clips: int | None = DEFAULT_MAX_CLIPS,
 ) -> Path:
     """Run LLM clip selection (or direct time-range extraction) and write clips.json."""
     clips_path = project_dir / "clips.json"
@@ -466,14 +480,6 @@ def analyze_transcript(
             return clips_path
 
     segments = json.loads(transcript_path.read_text(encoding="utf-8"))
-    total_sec = segments[-1]["end"] if segments else 0.0
-
-    if total_sec < 720:
-        target_clips = 2
-    elif total_sec < 1500:
-        target_clips = 4
-    else:
-        target_clips = 6
 
     peak_windows = _detect_audio_peaks(audio_path)
     allow_long_clip = bool(user_prompt and _prompt_has_explicit_time_range(user_prompt))
@@ -487,14 +493,16 @@ def analyze_transcript(
 
     all_candidates: list[dict] = []
     total_chunks = len(chunks)
-    # A chunk only needs a few candidates: the global limit is applied after merging.
-    per_chunk_target = (
-        target_clips + 2 if total_chunks == 1 else min(target_clips, _MULTI_CHUNK_MAX_CLIPS)
+    # Keep per-chunk requests bounded so the JSON reply stays inside num_predict.
+    per_chunk_limit = (
+        max(1, min(max_clips, _MULTI_CHUNK_MAX_CLIPS))
+        if max_clips is not None
+        else _MULTI_CHUNK_MAX_CLIPS
     )
     failed_chunks = 0
     for chunk_idx, chunk in enumerate(chunks):
         compact_text = _format_chunk_text(chunk, peak_windows)
-        prompt = _build_analysis_prompt(compact_text, user_prompt, per_chunk_target, allow_long_clip)
+        prompt = _build_analysis_prompt(compact_text, user_prompt, per_chunk_limit, allow_long_clip)
         try:
             parsed = _query_ollama(prompt)
         except ValueError as exc:
@@ -531,7 +539,7 @@ def analyze_transcript(
     else:
         valid_clips = [
             c for c in all_candidates
-            if c["is_self_contained"] and c["viral_score"] >= 7
+            if c["is_self_contained"] and c["viral_score"] >= min_score
             and (c["end"] - c["start"]) >= 15
         ]
 
@@ -556,10 +564,11 @@ def analyze_transcript(
 
     if user_prompt:
         requested_limit = _parse_requested_clip_limit(user_prompt)
-        if requested_limit is not None:
-            final_clips = final_clips[:requested_limit]
-    else:
-        final_clips = final_clips[:target_clips]
+        effective_limit = requested_limit if requested_limit is not None else max_clips
+        if effective_limit is not None:
+            final_clips = final_clips[:effective_limit]
+    elif max_clips is not None:
+        final_clips = final_clips[:max_clips]
 
     for clip in final_clips:
         clip.pop("_touches_boundary", None)

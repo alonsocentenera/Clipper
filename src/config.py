@@ -15,6 +15,10 @@ OLLAMA_MODEL = "qwen3.5-clips:latest"
 OLLAMA_NUM_CTX = 8192
 OLLAMA_TEMPERATURE = 0.2
 
+# Clip selection
+DEFAULT_MIN_SCORE = 7
+DEFAULT_MAX_CLIPS: int | None = None
+
 # Renderizado vertical (9:16) y Split-Screen
 OUT_WIDTH = 1080
 OUT_HEIGHT = 1920

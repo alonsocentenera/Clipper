@@ -663,7 +663,8 @@ class TestChunkedResilience:
             assert body["think"] is False
             assert body["options"]["num_predict"] == 2048
             prompt = body["messages"][0]["content"]
-            assert "exactamente 3 clips" in prompt
+            assert "hasta 3 clips" in prompt
+            assert "lista vacía []" in prompt
             assert "una sola frase corta" in prompt
 
     def test_single_failing_chunk_does_not_abort_analysis(self, tmp_path: Path, capsys) -> None:
@@ -703,4 +704,156 @@ class TestChunkedResilience:
             pytest.raises(ValueError, match="invalid JSON"),
         ):
             analyze_transcript(transcript_path, words_path, audio_path, tmp_path, force=True)
+
+
+# ---------------------------------------------------------------------------
+# Quality-based filtering: empty chunks, min_score, and optional max_clips
+# ---------------------------------------------------------------------------
+
+def _make_candidate_dict(start: float, end: float, score: int, title: str = "Clip") -> dict:
+    return {
+        "topic": "demo",
+        "setup_context": "intro",
+        "payoff": "reveal",
+        "is_self_contained": True,
+        "start_quote": "",
+        "end_quote": "",
+        "start": start,
+        "end": end,
+        "viral_score": score,
+        "title": title,
+    }
+
+
+def _ollama_clips_bytes(clips: list[dict]) -> bytes:
+    return json.dumps({"message": {"content": json.dumps({"clips": clips})}}).encode()
+
+
+class TestQualityBasedFiltering:
+    def _write_project(self, tmp_path: Path, segment_count: int = 120) -> tuple[Path, Path, Path]:
+        segments = _make_segments(segment_count)
+        transcript_path = tmp_path / "transcript.json"
+        words_path = tmp_path / "words.json"
+        transcript_path.write_text(json.dumps(segments), encoding="utf-8")
+        words_path.write_text("[]", encoding="utf-8")
+        audio_path = tmp_path / "audio.m4a"
+        audio_path.write_bytes(b"")
+        return transcript_path, words_path, audio_path
+
+    def test_empty_chunk_responses_handled_cleanly(self, tmp_path: Path) -> None:
+        transcript_path, words_path, audio_path = self._write_project(tmp_path, segment_count=120)
+        chunks = _chunk_transcript(_make_segments(120))
+        assert len(chunks) > 1
+
+        empty_resp = _ollama_clips_bytes([])
+        good_resp = _ollama_clips_bytes([_make_candidate_dict(100.0, 140.0, 8, "Only good clip")])
+        responses = [empty_resp] * (len(chunks) - 1) + [good_resp]
+
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch("src.analyze.urllib.request.urlopen", side_effect=_fake_urlopen(responses)),
+        ):
+            clips_path = analyze_transcript(
+                transcript_path, words_path, audio_path, tmp_path, force=True
+            )
+
+        clips = json.loads(clips_path.read_text(encoding="utf-8"))
+        assert len(clips) == 1
+        assert clips[0]["title"] == "Only good clip"
+
+    def test_full_video_yielding_zero_clips_does_not_crash(self, tmp_path: Path) -> None:
+        transcript_path, words_path, audio_path = self._write_project(tmp_path, segment_count=120)
+        chunks = _chunk_transcript(_make_segments(120))
+        assert len(chunks) > 1
+
+        empty_resp = _ollama_clips_bytes([])
+
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch(
+                "src.analyze.urllib.request.urlopen",
+                side_effect=_fake_urlopen([empty_resp] * len(chunks)),
+            ),
+        ):
+            clips_path = analyze_transcript(
+                transcript_path, words_path, audio_path, tmp_path, force=True
+            )
+
+        clips = json.loads(clips_path.read_text(encoding="utf-8"))
+        assert clips == []
+
+    def test_min_score_filters_out_clips_below_threshold(self, tmp_path: Path) -> None:
+        transcript_path, words_path, audio_path = self._write_project(tmp_path, segment_count=10)
+        candidates = [
+            _make_candidate_dict(0.0, 30.0, 6, "Score 6"),
+            _make_candidate_dict(40.0, 70.0, 7, "Score 7"),
+            _make_candidate_dict(80.0, 110.0, 8, "Score 8"),
+            _make_candidate_dict(120.0, 150.0, 9, "Score 9"),
+        ]
+        resp = _ollama_clips_bytes(candidates)
+
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch("src.analyze.urllib.request.urlopen", side_effect=_fake_urlopen([resp])),
+        ):
+            default_path = analyze_transcript(
+                transcript_path, words_path, audio_path, tmp_path, force=True
+            )
+
+        default_clips = json.loads(default_path.read_text(encoding="utf-8"))
+        assert [c["viral_score"] for c in default_clips] == [9, 8, 7]
+
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch("src.analyze.urllib.request.urlopen", side_effect=_fake_urlopen([resp])),
+        ):
+            strict_path = analyze_transcript(
+                transcript_path, words_path, audio_path, tmp_path, force=True, min_score=8
+            )
+
+        strict_clips = json.loads(strict_path.read_text(encoding="utf-8"))
+        assert [c["viral_score"] for c in strict_clips] == [9, 8]
+
+    def test_max_clips_none_returns_all_qualifying_clips_without_truncating(self, tmp_path: Path) -> None:
+        transcript_path, words_path, audio_path = self._write_project(tmp_path, segment_count=10)
+        candidates = [
+            _make_candidate_dict(i * 50.0, i * 50.0 + 30.0, 7 + (i % 3), f"Clip {i}")
+            for i in range(8)
+        ]
+        resp = _ollama_clips_bytes(candidates)
+
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch("src.analyze.urllib.request.urlopen", side_effect=_fake_urlopen([resp])),
+        ):
+            clips_path = analyze_transcript(
+                transcript_path, words_path, audio_path, tmp_path, force=True, max_clips=None
+            )
+
+        clips = json.loads(clips_path.read_text(encoding="utf-8"))
+        assert len(clips) == 8
+
+    def test_explicit_max_clips_caps_results_to_highest_scoring(self, tmp_path: Path) -> None:
+        transcript_path, words_path, audio_path = self._write_project(tmp_path, segment_count=10)
+        candidates = [
+            _make_candidate_dict(0.0, 30.0, 7, "Score 7"),
+            _make_candidate_dict(50.0, 80.0, 10, "Score 10"),
+            _make_candidate_dict(100.0, 130.0, 8, "Score 8"),
+            _make_candidate_dict(150.0, 180.0, 9, "Score 9"),
+            _make_candidate_dict(200.0, 230.0, 7, "Score 7b"),
+        ]
+        resp = _ollama_clips_bytes(candidates)
+
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch("src.analyze.urllib.request.urlopen", side_effect=_fake_urlopen([resp])),
+        ):
+            clips_path = analyze_transcript(
+                transcript_path, words_path, audio_path, tmp_path, force=True, max_clips=3
+            )
+
+        clips = json.loads(clips_path.read_text(encoding="utf-8"))
+        assert len(clips) == 3
+        assert [c["viral_score"] for c in clips] == [10, 9, 8]
+
 

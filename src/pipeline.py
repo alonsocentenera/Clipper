@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 from src.analyze import analyze_transcript
-from src.config import DEFAULT_LAYOUT
+from src.config import DEFAULT_LAYOUT, DEFAULT_MAX_CLIPS, DEFAULT_MIN_SCORE
 from src.download import download_media
 from src.render import _subtitle_path, render_clip
 from src.transcribe import transcribe_audio
@@ -60,6 +60,8 @@ def run_pipeline(
     prompt: str | None = None,
     only_render: bool = False,
     json_progress: bool = False,
+    min_score: int = DEFAULT_MIN_SCORE,
+    max_clips: int | None = DEFAULT_MAX_CLIPS,
 ) -> list[Path]:
     """Run all pipeline stages and return the rendered clip paths."""
     def emit(stage: str, status: str, percent: int, message: str, data: dict | None = None) -> None:
@@ -107,6 +109,8 @@ def run_pipeline(
                 force=force_analyze or bool(prompt),
                 user_prompt=prompt,
                 on_progress=on_analyze_progress if json_progress else None,
+                min_score=min_score,
+                max_clips=max_clips,
             )
             emit("analyze", "completed", 100, "Clip selection completed")
 
@@ -183,6 +187,18 @@ def main() -> None:
         help="Omite descarga, transcripción y análisis; carga clips.json y words.json existentes",
     )
     parser.add_argument(
+        "--min-score",
+        type=int,
+        default=DEFAULT_MIN_SCORE,
+        help=f"Puntuación mínima de viralidad (1-10) para conservar un clip (por defecto: {DEFAULT_MIN_SCORE})",
+    )
+    parser.add_argument(
+        "--max-clips",
+        type=int,
+        default=DEFAULT_MAX_CLIPS,
+        help="Límite máximo opcional de clips a renderizar (por defecto: sin límite)",
+    )
+    parser.add_argument(
         "--json-progress",
         action="store_true",
         help="Emite progreso en JSON Lines por stdout para integraciones GUI",
@@ -196,6 +212,8 @@ def main() -> None:
         prompt=args.prompt,
         only_render=args.only_render,
         json_progress=args.json_progress,
+        min_score=args.min_score,
+        max_clips=args.max_clips,
     )
 
 
