@@ -1,11 +1,13 @@
 import argparse
 import json
+import signal
 import sys
 from pathlib import Path
 
 from src.analyze import analyze_transcript
 from src.config import DEFAULT_LAYOUT, DEFAULT_MAX_CLIPS, DEFAULT_MIN_SCORE
 from src.download import download_media
+from src.process import terminate_active_processes
 from src.render import _subtitle_path, render_clip
 from src.transcribe import transcribe_audio
 
@@ -64,6 +66,15 @@ def _load_only_render_artifacts(project_dir: Path) -> tuple[list, list]:
     return clips, words
 
 
+def _cleanup_stale_outputs(directory: Path, pattern: str, keep_count: int) -> None:
+    if not directory.is_dir():
+        return
+    for path in directory.glob(pattern):
+        suffix = path.stem.removeprefix("clip_")
+        if suffix.isdigit() and int(suffix) > keep_count:
+            path.unlink(missing_ok=True)
+
+
 def run_pipeline(
     source: str,
     layout: str = DEFAULT_LAYOUT,
@@ -83,15 +94,17 @@ def run_pipeline(
     try:
         emit("download", "started", 0, "Downloading video and audio")
         _log("1/4 Descargando vídeo y audio...", json_progress)
-        project_dir, video_path, _ = download_media(source, progress_to_stderr=json_progress)
+        project_dir, video_path, audio_path = download_media(
+            source,
+            progress_to_stderr=json_progress,
+            extract_audio=not only_render,
+        )
         emit("download", "completed", 100, "Download completed")
 
         if only_render:
             _log("  (--only-render: omitiendo transcripción y análisis)", json_progress)
             clips, words = _load_only_render_artifacts(project_dir)
         else:
-            audio_path = project_dir / "audio.m4a"
-
             current_stage = "transcribe"
             emit("transcribe", "started", 0, "Transcribing audio")
             _log("2/4 Transcribiendo con Faster-Whisper...", json_progress)
@@ -133,6 +146,8 @@ def run_pipeline(
 
         current_stage = "render"
         total_clips = len(clips)
+        _cleanup_stale_outputs(clips_dir, "clip_*.mp4", total_clips)
+        _cleanup_stale_outputs(project_dir / "subtitles", "clip_*.ass", total_clips)
         emit("render", "started", 0, f"Rendering {total_clips} clips", {"total_clips": total_clips})
         _log(f"4/4 Renderizando {total_clips} clips (layout={layout})...", json_progress)
         output_paths: list[Path] = []
@@ -154,6 +169,7 @@ def run_pipeline(
                 words=words,
                 titulo=clip_title,
                 layout=layout,
+                progress_to_stderr=json_progress,
             )
             output_paths.append(out_path)
             percent = round(idx / total_clips * 100) if total_clips else 100
@@ -169,6 +185,10 @@ def run_pipeline(
         _log(f"¡Terminado! Clips guardados en: {clips_dir}", json_progress)
         emit("done", "completed", 100, "Pipeline finished", {"clips": [str(p) for p in output_paths]})
         return output_paths
+    except KeyboardInterrupt:
+        terminate_active_processes()
+        emit(current_stage, "cancelled", 0, "Pipeline cancelled", {"cancelled": True})
+        raise
     except Exception as exc:
         if json_progress:
             _emit_progress(
@@ -218,16 +238,34 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    run_pipeline(
-        source=args.source,
-        layout=args.layout,
-        force_analyze=args.force_analyze,
-        prompt=args.prompt,
-        only_render=args.only_render,
-        json_progress=args.json_progress,
-        min_score=args.min_score,
-        max_clips=args.max_clips,
-    )
+    def _handle_signal(_signum: int, _frame: object) -> None:
+        terminate_active_processes()
+        raise KeyboardInterrupt
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM) if hasattr(signal, "SIGTERM") else None
+    signal.signal(signal.SIGINT, _handle_signal)
+    if prev_sigterm is not None:
+        signal.signal(signal.SIGTERM, _handle_signal)
+
+    try:
+        run_pipeline(
+            source=args.source,
+            layout=args.layout,
+            force_analyze=args.force_analyze,
+            prompt=args.prompt,
+            only_render=args.only_render,
+            json_progress=args.json_progress,
+            min_score=args.min_score,
+            max_clips=args.max_clips,
+        )
+    except KeyboardInterrupt:
+        _log("Ejecución cancelada.", args.json_progress)
+        sys.exit(130)
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 if __name__ == "__main__":

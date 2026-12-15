@@ -17,6 +17,7 @@ from src.config import (
     OLLAMA_TEMPERATURE,
     OLLAMA_URL,
 )
+from src.process import atomic_write_text
 
 # Silence gap thresholds and boundary padding constants (seconds)
 _SNAP_SILENCE_START = 0.35
@@ -447,6 +448,47 @@ def _query_ollama(prompt: str) -> ClipSelection:
     ) from last_exc
 
 
+def _is_clips_cache_valid(
+    clips_path: Path,
+    meta_path: Path,
+    min_score: int,
+    max_clips: int | None,
+) -> bool:
+    if not (clips_path.exists() and clips_path.stat().st_size > 0):
+        return False
+    if not meta_path.exists():
+        return True
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return (
+        meta.get("user_prompt") is None
+        and meta.get("min_score") == min_score
+        and meta.get("max_clips") == max_clips
+        and meta.get("model") == OLLAMA_MODEL
+    )
+
+
+def _write_clips_artifacts(
+    clips_path: Path,
+    meta_path: Path,
+    clips: list[dict],
+    *,
+    min_score: int,
+    max_clips: int | None,
+    user_prompt: str | None,
+) -> None:
+    atomic_write_text(clips_path, json.dumps(clips, ensure_ascii=False, indent=2))
+    meta = {
+        "min_score": min_score,
+        "max_clips": max_clips,
+        "user_prompt": user_prompt,
+        "model": OLLAMA_MODEL,
+    }
+    atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
+
+
 def analyze_transcript(
     transcript_path: Path,
     words_path: Path,
@@ -460,7 +502,10 @@ def analyze_transcript(
 ) -> Path:
     """Run LLM clip selection (or direct time-range extraction) and write clips.json."""
     clips_path = project_dir / "clips.json"
-    if clips_path.exists() and not force and not user_prompt:
+    meta_path = project_dir / "clips_meta.json"
+    if not force and not user_prompt and _is_clips_cache_valid(
+        clips_path, meta_path, min_score, max_clips
+    ):
         return clips_path
 
     words = json.loads(words_path.read_text(encoding="utf-8"))
@@ -485,9 +530,13 @@ def analyze_transcript(
                 viral_score=10,
                 title=user_prompt.strip()[:60],
             )
-            clips_path.write_text(
-                json.dumps([candidate.model_dump()], ensure_ascii=False, indent=2),
-                encoding="utf-8",
+            _write_clips_artifacts(
+                clips_path,
+                meta_path,
+                [candidate.model_dump()],
+                min_score=min_score,
+                max_clips=max_clips,
+                user_prompt=user_prompt,
             )
             return clips_path
 
@@ -587,5 +636,12 @@ def analyze_transcript(
     for clip in final_clips:
         clip.pop("_touches_boundary", None)
 
-    clips_path.write_text(json.dumps(final_clips, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_clips_artifacts(
+        clips_path,
+        meta_path,
+        final_clips,
+        min_score=min_score,
+        max_clips=max_clips,
+        user_prompt=user_prompt,
+    )
     return clips_path

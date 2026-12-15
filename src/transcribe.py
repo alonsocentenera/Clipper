@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 from faster_whisper import WhisperModel
 from src.config import WHISPER_COMPUTE_TYPE, WHISPER_DEVICE, WHISPER_MODEL
+from src.process import atomic_write_text
 
 
 def _register_windows_cuda_dlls() -> None:
@@ -29,7 +30,12 @@ def transcribe_audio(audio_path: Path, project_dir: Path) -> tuple[Path, Path]:
     transcript_path = project_dir / "transcript.json"
     words_path = project_dir / "words.json"
 
-    if transcript_path.exists() and words_path.exists():
+    if (
+        transcript_path.exists()
+        and words_path.exists()
+        and transcript_path.stat().st_size > 0
+        and words_path.stat().st_size > 0
+    ):
         return transcript_path, words_path
 
     _register_windows_cuda_dlls()
@@ -57,6 +63,12 @@ def transcribe_audio(audio_path: Path, project_dir: Path) -> tuple[Path, Path]:
                     "end": round(w.end, 2),
                 })
 
-    transcript_path.write_text(json.dumps(segments_data, ensure_ascii=False, indent=2), encoding="utf-8")
-    words_path.write_text(json.dumps(words_data, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(
+        transcript_path,
+        json.dumps(segments_data, ensure_ascii=False, indent=2),
+    )
+    atomic_write_text(
+        words_path,
+        json.dumps(words_data, ensure_ascii=False, indent=2),
+    )
     return transcript_path, words_path

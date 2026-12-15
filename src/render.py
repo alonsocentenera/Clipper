@@ -1,5 +1,6 @@
+import os
 from pathlib import Path
-import subprocess
+import sys
 
 from src.config import (
     AUDIO_LOUDNORM,
@@ -12,6 +13,7 @@ from src.config import (
     SPLIT_BOTTOM_HEIGHT,
     SPLIT_TOP_HEIGHT,
 )
+from src.process import atomic_write_text, run_cancellable
 from src.vision import WebcamBox, detect_streamer_webcam
 
 
@@ -91,8 +93,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             line = " ".join(parts)
             events.append(f"Dialogue: 0,{_fmt_ass_time(w_start)},{_fmt_ass_time(w_end)},Default,,0,0,0,,{line}")
 
-    ass_path.parent.mkdir(parents=True, exist_ok=True)
-    ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+    atomic_write_text(ass_path, header + "\n".join(events) + "\n")
 
 
 def _escape_ass_path(ass_path: Path) -> str:
@@ -134,6 +135,7 @@ def render_clip(
     words: list[dict],
     titulo: str = "",
     layout: str = DEFAULT_LAYOUT,
+    progress_to_stderr: bool = False,
 ) -> None:
     webcam_box: WebcamBox | None = None
     if layout in ("auto", "split"):
@@ -145,6 +147,8 @@ def render_clip(
     filter_complex = _build_filter_complex(ass_path, webcam_box)
     duration = max(0.5, end_sec - start_sec)
 
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_output = output_path.with_name(f"{output_path.stem}.tmp{output_path.suffix}")
     cmd = [
         "ffmpeg", "-y",
         "-hwaccel", "cuda",
@@ -161,6 +165,11 @@ def render_clip(
         "-af", AUDIO_LOUDNORM,
         "-c:a", "aac", "-b:a", "192k",
         "-movflags", "+faststart",
-        str(output_path),
+        str(tmp_output),
     ]
-    subprocess.run(cmd, check=True)
+    try:
+        run_cancellable(cmd, check=True, stdout=sys.stderr if progress_to_stderr else None)
+        os.replace(tmp_output, output_path)
+    except BaseException:
+        tmp_output.unlink(missing_ok=True)
+        raise

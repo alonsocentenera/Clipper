@@ -872,3 +872,59 @@ class TestQualityBasedFiltering:
         assert [c["viral_score"] for c in clips] == [10, 9, 8]
 
 
+class TestClipsCacheInvalidation:
+    def test_cache_reused_when_params_match_and_invalidated_when_changed(self, tmp_path: Path) -> None:
+        segments = _make_segments(10)
+        transcript_path = tmp_path / "transcript.json"
+        words_path = tmp_path / "words.json"
+        audio_path = tmp_path / "audio.m4a"
+        transcript_path.write_text(json.dumps(segments), encoding="utf-8")
+        words_path.write_text("[]", encoding="utf-8")
+        audio_path.write_bytes(b"")
+
+        resp = _ollama_clips_bytes([_make_candidate_dict(0.0, 30.0, 8, "Cached")])
+
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch("src.analyze.urllib.request.urlopen", side_effect=_fake_urlopen([resp])) as mock_open,
+        ):
+            analyze_transcript(transcript_path, words_path, audio_path, tmp_path, min_score=7, max_clips=3)
+            assert mock_open.call_count == 1
+
+            # Same params hit cache
+            analyze_transcript(transcript_path, words_path, audio_path, tmp_path, min_score=7, max_clips=3)
+            assert mock_open.call_count == 1
+
+        # Changing min_score invalidates cache
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch("src.analyze.urllib.request.urlopen", side_effect=_fake_urlopen([resp])) as mock_open,
+        ):
+            analyze_transcript(transcript_path, words_path, audio_path, tmp_path, min_score=8, max_clips=3)
+            assert mock_open.call_count == 1
+
+    def test_prompt_run_does_not_poison_subsequent_default_run(self, tmp_path: Path) -> None:
+        segments = _make_segments(10)
+        transcript_path = tmp_path / "transcript.json"
+        words_path = tmp_path / "words.json"
+        audio_path = tmp_path / "audio.m4a"
+        transcript_path.write_text(json.dumps(segments), encoding="utf-8")
+        words_path.write_text("[]", encoding="utf-8")
+        audio_path.write_bytes(b"")
+
+        analyze_transcript(
+            transcript_path, words_path, audio_path, tmp_path, user_prompt="0:00 al 0:15"
+        )
+
+        resp = _ollama_clips_bytes([_make_candidate_dict(0.0, 30.0, 9, "Auto clip")])
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch("src.analyze.urllib.request.urlopen", side_effect=_fake_urlopen([resp])) as mock_open,
+        ):
+            clips_path = analyze_transcript(transcript_path, words_path, audio_path, tmp_path)
+
+        assert mock_open.call_count == 1
+        clips = json.loads(clips_path.read_text(encoding="utf-8"))
+        assert clips[0]["title"] == "Auto clip"
+
+

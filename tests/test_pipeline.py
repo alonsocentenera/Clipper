@@ -106,6 +106,7 @@ class TestOnlyRenderFlag:
     def test_download_still_runs_to_obtain_video_path(self, tmp_path: Path) -> None:
         mock_download, _, _, _ = self._run_main_only_render(tmp_path)
         mock_download.assert_called_once()
+        assert mock_download.call_args.kwargs["extract_audio"] is False
 
     def test_transcribe_skipped(self, tmp_path: Path) -> None:
         _, mock_transcribe, _, _ = self._run_main_only_render(tmp_path)
@@ -488,3 +489,55 @@ class TestAnalyzeOnProgress:
             )
 
         assert reported_at_query_count == list(range(1, completed_queries + 1))
+
+
+class TestCleanupAndCancellation:
+    def test_stale_clips_and_subtitles_are_removed_on_fewer_or_zero_clips(self, tmp_path: Path) -> None:
+        src_video = tmp_path / "video.mp4"
+        src_video.write_bytes(b"fake")
+        project_dir = tmp_path / "proyectos" / "test_proj"
+        clips_dir = project_dir / "clips"
+        subs_dir = project_dir / "subtitles"
+        clips_dir.mkdir(parents=True)
+        subs_dir.mkdir(parents=True)
+
+        (clips_dir / "clip_01.mp4").write_bytes(b"old1")
+        (clips_dir / "clip_02.mp4").write_bytes(b"old2")
+        (subs_dir / "clip_01.ass").write_text("old1", encoding="utf-8")
+        (subs_dir / "clip_02.ass").write_text("old2", encoding="utf-8")
+        (project_dir / "clips.json").write_text("[]", encoding="utf-8")
+        (project_dir / "words.json").write_text("[]", encoding="utf-8")
+
+        with (
+            patch.object(_pipeline, "download_media", return_value=(project_dir, src_video, project_dir / "audio.m4a")),
+            patch.object(_pipeline, "render_clip", MagicMock()) as mock_render,
+        ):
+            out = _pipeline.run_pipeline(str(src_video), only_render=True)
+
+        assert out == []
+        mock_render.assert_not_called()
+        assert not (clips_dir / "clip_01.mp4").exists()
+        assert not (clips_dir / "clip_02.mp4").exists()
+        assert not (subs_dir / "clip_01.ass").exists()
+        assert not (subs_dir / "clip_02.ass").exists()
+
+    def test_keyboard_interrupt_terminates_children_and_emits_cancelled_json(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        src_video = tmp_path / "video.mp4"
+        src_video.write_bytes(b"fake")
+        project_dir = tmp_path / "proyectos" / "test_proj"
+        project_dir.mkdir(parents=True)
+
+        with (
+            patch.object(_pipeline, "download_media", side_effect=KeyboardInterrupt),
+            patch.object(_pipeline, "terminate_active_processes") as mock_terminate,
+            pytest.raises(KeyboardInterrupt),
+        ):
+            _pipeline.run_pipeline(str(src_video), json_progress=True)
+
+        mock_terminate.assert_called_once()
+        events = _parse_stdout(capsys)
+        assert events[-1]["stage"] == "download"
+        assert events[-1]["status"] == "cancelled"
+        assert events[-1]["data"]["cancelled"] is True
