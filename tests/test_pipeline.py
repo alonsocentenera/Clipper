@@ -1,22 +1,13 @@
-"""Offline tests for pipeline.py --only-render behaviour."""
+"""Offline tests for src/pipeline.py orchestration, CLI flags, and progress events."""
 import json
-import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-# ---------------------------------------------------------------------------
-# Block heavy GPU dependencies absent in the test environment.
-# Must happen before src.pipeline is first imported.
-# ---------------------------------------------------------------------------
-sys.modules.setdefault("faster_whisper", MagicMock())
-sys.modules.setdefault("torch", MagicMock())
-sys.modules.setdefault("cv2", MagicMock())
-
-import src.pipeline as _pipeline  # noqa: E402
-from src.analyze import ClipSelection, analyze_transcript as _analyze_transcript  # noqa: E402
-from src.pipeline import _load_only_render_artifacts  # noqa: E402
+import src.pipeline as _pipeline
+from src.analyze import ClipSelection, analyze_transcript as _analyze_transcript
+from src.pipeline import ProgressEvent, _build_parser, _load_only_render_artifacts
 
 
 # ---------------------------------------------------------------------------
@@ -279,7 +270,10 @@ def _run_main(
     fake_audio.write_bytes(b"fake")
     transcript_path.write_text("[]", encoding="utf-8")
     words_path.write_text(json.dumps(_SAMPLE_WORDS), encoding="utf-8")
-    clips_path.write_text(json.dumps(clips or _SAMPLE_CLIPS), encoding="utf-8")
+    clips_path.write_text(
+        json.dumps(clips if clips is not None else _SAMPLE_CLIPS),
+        encoding="utf-8",
+    )
 
     mock_analyze = MagicMock(side_effect=_fake_analyze(clips_path, total_chunks))
     mock_render = MagicMock()
@@ -581,3 +575,157 @@ class TestCleanupAndCancellation:
         assert events[-1]["stage"] == "download"
         assert events[-1]["status"] == "cancelled"
         assert events[-1]["data"]["cancelled"] is True
+
+    def test_main_keyboard_interrupt_exits_130_with_stderr_notice(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        src_video = tmp_path / "video.mp4"
+        src_video.write_bytes(b"fake")
+
+        with (
+            patch.object(_pipeline, "download_media", side_effect=KeyboardInterrupt),
+            patch.object(_pipeline, "terminate_active_processes"),
+            patch("sys.argv", ["src.pipeline", str(src_video), "--json-progress"]),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            _pipeline.main()
+
+        assert exc_info.value.code == 130
+        captured = capsys.readouterr()
+        assert "cancelada" in captured.err.lower()
+        events = [json.loads(line) for line in captured.out.splitlines() if line.strip()]
+        assert events[-1]["status"] == "cancelled"
+
+    def test_main_error_emits_json_error_event_logs_stderr_and_exits_1(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        src_video = tmp_path / "video.mp4"
+        src_video.write_bytes(b"fake")
+
+        with (
+            patch.object(_pipeline, "download_media", side_effect=RuntimeError("boom failure")),
+            patch("sys.argv", ["src.pipeline", str(src_video), "--json-progress"]),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            _pipeline.main()
+
+        assert exc_info.value.code == 1
+        captured = capsys.readouterr()
+        assert "boom failure" in captured.err
+        events = [json.loads(line) for line in captured.out.splitlines() if line.strip()]
+        assert events[-1]["stage"] == "download"
+        assert events[-1]["status"] == "error"
+        assert events[-1]["data"]["error"] == "RuntimeError"
+        assert "boom failure" in events[-1]["message"]
+
+
+class TestProgressEventsAndCliValidation:
+    def test_run_pipeline_on_event_callback_emits_typed_events_without_stdio(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        project_dir = tmp_path / "proyectos" / "test_proj"
+        project_dir.mkdir(parents=True)
+        fake_video = project_dir / "video.mp4"
+        fake_audio = project_dir / "audio.m4a"
+        transcript_path = project_dir / "transcript.json"
+        words_path = project_dir / "words.json"
+        clips_path = project_dir / "clips.json"
+        fake_video.write_bytes(b"fake")
+        fake_audio.write_bytes(b"fake")
+        transcript_path.write_text("[]", encoding="utf-8")
+        words_path.write_text(json.dumps(_SAMPLE_WORDS), encoding="utf-8")
+        clips_path.write_text(json.dumps(_SAMPLE_CLIPS), encoding="utf-8")
+
+        received: list[ProgressEvent] = []
+        with (
+            patch.object(_pipeline, "download_media", return_value=(project_dir, fake_video, fake_audio)),
+            patch.object(_pipeline, "is_download_cached", return_value=True),
+            patch.object(_pipeline, "transcribe_audio", return_value=(transcript_path, words_path)),
+            patch.object(_pipeline, "analyze_transcript", return_value=clips_path),
+            patch.object(_pipeline, "render_clip", MagicMock()),
+        ):
+            out = _pipeline.run_pipeline(str(fake_video), on_event=received.append)
+
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == ""
+        assert len(out) == 1
+        assert all(isinstance(ev, ProgressEvent) for ev in received)
+
+        download_done = next(e for e in received if e.stage == "download" and e.status == "completed")
+        assert download_done.data == {
+            "project_dir": str(project_dir),
+            "project_id": "test_proj",
+            "cached": True,
+        }
+        transcribe_done = next(e for e in received if e.stage == "transcribe" and e.status == "completed")
+        assert transcribe_done.data["cached"] is True
+        analyze_done = next(e for e in received if e.stage == "analyze" and e.status == "completed")
+        assert analyze_done.data["cached"] is True
+
+        render_prog = next(e for e in received if e.stage == "render" and e.status == "progress")
+        assert render_prog.data == {
+            "current_clip": 1,
+            "total_clips": 1,
+            "path": str(project_dir / "clips" / "clip_01.mp4"),
+            "title": "Test clip",
+            "start": 10.0,
+            "end": 45.0,
+        }
+
+    def test_json_progress_zero_clips_run(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _, _, mock_render = _run_main(tmp_path, ["--json-progress"], clips=[])
+        mock_render.assert_not_called()
+
+        events = _parse_stdout(capsys)
+        render_started = next(e for e in events if e["stage"] == "render" and e["status"] == "started")
+        assert render_started["data"]["total_clips"] == 0
+        assert not [e for e in events if e["stage"] == "render" and e["status"] == "progress"]
+        assert events[-1]["stage"] == "done"
+        assert events[-1]["data"]["clips"] == []
+
+    def test_json_progress_cached_false_when_stages_execute_fresh(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _run_main(tmp_path, ["--json-progress"], total_chunks=2)
+        events = _parse_stdout(capsys)
+        analyze_done = next(e for e in events if e["stage"] == "analyze" and e["status"] == "completed")
+        assert analyze_done["data"]["cached"] is False
+
+    @pytest.mark.parametrize(
+        "bad_args",
+        [
+            ["--min-score", "0"],
+            ["--min-score", "11"],
+            ["--min-score", "abc"],
+            ["--max-clips", "0"],
+            ["--max-clips", "-3"],
+            ["--max-clips", "xyz"],
+        ],
+    )
+    def test_cli_rejects_out_of_range_min_score_and_max_clips(self, bad_args: list[str]) -> None:
+        parser = _build_parser()
+        with pytest.raises(SystemExit) as exc_info:
+            parser.parse_args(["video.mp4", *bad_args])
+        assert exc_info.value.code == 2
+
+    def test_cli_description_uses_clipper_brand(self) -> None:
+        desc = _build_parser().description or ""
+        assert "Clipper" in desc
+        assert "ClipFinder1" not in desc
+
+    def test_run_pipeline_only_render_missing_artifacts_raises_file_not_found(
+        self, tmp_path: Path
+    ) -> None:
+        project_dir = tmp_path / "proyectos" / "empty"
+        project_dir.mkdir(parents=True)
+        src_video = tmp_path / "video.mp4"
+        src_video.write_bytes(b"fake")
+
+        with (
+            patch.object(_pipeline, "download_media", return_value=(project_dir, src_video, project_dir / "audio.m4a")),
+            pytest.raises(FileNotFoundError, match="clips.json"),
+        ):
+            _pipeline.run_pipeline(str(src_video), only_render=True)

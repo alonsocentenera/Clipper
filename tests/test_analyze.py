@@ -195,6 +195,30 @@ class TestDeduplicateOverlappingClips:
         assert len(result) == 1
         assert result[0]["start"] == pytest.approx(502)
 
+    def test_interior_clip_beats_boundary_clip_within_one_score_point(self) -> None:
+        boundary_clip = _make_clip(500, 540, 9)
+        boundary_clip["_touches_boundary"] = True
+        interior_clip = _make_clip(502, 542, 8)
+        interior_clip["_touches_boundary"] = False
+
+        result = _deduplicate_overlapping_clips([boundary_clip, interior_clip])
+
+        assert len(result) == 1
+        assert result[0]["viral_score"] == 8
+        assert result[0]["start"] == pytest.approx(502)
+
+    def test_boundary_clip_wins_when_two_or_more_points_higher(self) -> None:
+        boundary_clip = _make_clip(500, 540, 10)
+        boundary_clip["_touches_boundary"] = True
+        interior_clip = _make_clip(502, 542, 8)
+        interior_clip["_touches_boundary"] = False
+
+        result = _deduplicate_overlapping_clips([boundary_clip, interior_clip])
+
+        assert len(result) == 1
+        assert result[0]["viral_score"] == 10
+        assert result[0]["start"] == pytest.approx(500)
+
 
 # ---------------------------------------------------------------------------
 # _chunk_transcript
@@ -256,56 +280,61 @@ class TestChunkTranscript:
 # ---------------------------------------------------------------------------
 
 class TestClipFiltering:
-    """Verify that the Pydantic model and filter logic reject bad clips."""
+    """Verify analyze_transcript rejects bad candidates and enforces auto-mode bounds."""
 
-    def test_is_self_contained_false_excluded(self) -> None:
-        from src.analyze import ClipCandidate
-        clip = ClipCandidate(
-            topic="test",
-            setup_context="context",
-            payoff="payoff",
-            is_self_contained=False,
-            start_quote="hola amigos cómo están",
-            end_quote="algo nuevo hoy aquí",
-            start=10.0,
-            end=45.0,
-            viral_score=9,
-            title="Clip test",
-        )
-        # Mirrors the filter in analyze_transcript
-        assert not clip.is_self_contained
+    def _run_with_candidates(
+        self,
+        tmp_path: Path,
+        candidates: list[dict],
+        min_score: int = 7,
+    ) -> list[dict]:
+        segments = _make_segments(10)
+        transcript_path = tmp_path / "transcript.json"
+        words_path = tmp_path / "words.json"
+        audio_path = tmp_path / "audio.m4a"
+        transcript_path.write_text(json.dumps(segments), encoding="utf-8")
+        words_path.write_text("[]", encoding="utf-8")
+        audio_path.write_bytes(b"")
 
-    def test_low_viral_score_excluded(self) -> None:
-        from src.analyze import ClipCandidate
-        clip = ClipCandidate(
-            topic="test",
-            setup_context="context",
-            payoff="payoff",
-            is_self_contained=True,
-            start_quote="hola amigos",
-            end_quote="algo nuevo",
-            start=10.0,
-            end=45.0,
-            viral_score=5,
-            title="Low score clip",
-        )
-        assert clip.viral_score < 7
+        resp = _ollama_clips_bytes(candidates)
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch("src.analyze.urllib.request.urlopen", side_effect=_fake_urlopen([resp])),
+        ):
+            clips_path = analyze_transcript(
+                transcript_path,
+                words_path,
+                audio_path,
+                tmp_path,
+                force=True,
+                min_score=min_score,
+            )
+        return json.loads(clips_path.read_text(encoding="utf-8"))
 
-    def test_high_score_self_contained_passes(self) -> None:
-        from src.analyze import ClipCandidate
-        clip = ClipCandidate(
-            topic="test",
-            setup_context="context",
-            payoff="payoff",
-            is_self_contained=True,
-            start_quote="hola amigos",
-            end_quote="algo nuevo",
-            start=10.0,
-            end=45.0,
-            viral_score=8,
-            title="Good clip",
-        )
-        assert clip.is_self_contained and clip.viral_score >= 7
+    def test_is_self_contained_false_excluded(self, tmp_path: Path) -> None:
+        bad = {**_make_candidate_dict(10.0, 45.0, 9, "Not self-contained"), "is_self_contained": False}
+        assert self._run_with_candidates(tmp_path, [bad]) == []
+
+    def test_low_viral_score_excluded(self, tmp_path: Path) -> None:
+        low = _make_candidate_dict(10.0, 45.0, 5, "Low score")
+        assert self._run_with_candidates(tmp_path, [low], min_score=7) == []
+
+    def test_auto_mode_rejects_clips_shorter_than_min_or_longer_than_safety_cap(
+        self, tmp_path: Path
+    ) -> None:
+        too_short = _make_candidate_dict(10.0, 20.0, 9, "Too short")
+        too_long = _make_candidate_dict(50.0, 50.0 + _SAFETY_MAX_CLIP_SEC + 30.0, 9, "Hallucinated long")
+        valid = _make_candidate_dict(300.0, 335.0, 8, "Good clip")
+
+        kept = self._run_with_candidates(tmp_path, [too_short, too_long, valid])
+        assert [c["title"] for c in kept] == ["Good clip"]
+
+    def test_high_score_self_contained_passes(self, tmp_path: Path) -> None:
+        good = _make_candidate_dict(10.0, 45.0, 8, "Good clip")
+        kept = self._run_with_candidates(tmp_path, [good])
+        assert len(kept) == 1
+        assert kept[0]["title"] == "Good clip"
+        assert kept[0]["viral_score"] == 8
 
 
 
@@ -1095,5 +1124,62 @@ class TestAnalyzeOptimizationsAndResilience:
             result = _query_ollama("prompt")
 
         assert len(result.clips) == 1
+
+    def test_ollama_timeout_and_url_error_retry_then_raise_connection_error(self) -> None:
+        from src.analyze import _query_ollama
+
+        for exc in (TimeoutError("read timed out"), urllib.error.URLError("connection refused")):
+            with (
+                patch("src.analyze.time.sleep") as mock_sleep,
+                patch("src.analyze.urllib.request.urlopen", side_effect=[exc, exc]) as mock_open,
+                pytest.raises(ConnectionError, match="Failed to reach Ollama"),
+            ):
+                _query_ollama("prompt")
+            assert mock_open.call_count == 2
+            mock_sleep.assert_called_once()
+
+    def test_detect_audio_peaks_empty_stream_returns_empty_set(self, tmp_path: Path) -> None:
+        from src.analyze import _detect_audio_peaks
+
+        fake_proc = MagicMock()
+        fake_proc.stdout = BytesIO(b"")
+        fake_proc.wait.return_value = 0
+
+        with patch("src.analyze.subprocess.Popen", return_value=fake_proc):
+            assert _detect_audio_peaks(tmp_path / "audio.m4a") == set()
+
+    def test_detect_audio_peaks_raises_on_ffmpeg_nonzero_exit(self, tmp_path: Path) -> None:
+        import subprocess
+        from src.analyze import _detect_audio_peaks
+
+        fake_proc = MagicMock()
+        fake_proc.stdout = BytesIO(b"")
+        fake_proc.wait.return_value = 1
+
+        with (
+            patch("src.analyze.subprocess.Popen", return_value=fake_proc),
+            pytest.raises(subprocess.CalledProcessError),
+        ):
+            _detect_audio_peaks(tmp_path / "audio.m4a")
+
+    def test_bisect_precomputed_word_indices_match_default_lookups(self) -> None:
+        large_words = [
+            {"word": f"tok{i}.", "start": float(i), "end": float(i) + 0.4}
+            for i in range(1000)
+        ]
+        word_starts = [w["start"] for w in large_words]
+        word_ends = [w["end"] for w in large_words]
+
+        a1 = _anchor_quotes_to_words("tok500 tok501", "tok520 tok521", 502.0, 520.0, large_words)
+        a2 = _anchor_quotes_to_words(
+            "tok500 tok501", "tok520 tok521", 502.0, 520.0, large_words, word_starts=word_starts
+        )
+        assert a1 == a2 == (500.0, 521.4)
+
+        s1 = _snap_to_sentence_boundary(500.0, 521.4, large_words)
+        s2 = _snap_to_sentence_boundary(
+            500.0, 521.4, large_words, word_starts=word_starts, word_ends=word_ends
+        )
+        assert s1 == s2
 
 

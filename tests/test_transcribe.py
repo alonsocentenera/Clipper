@@ -1,17 +1,12 @@
 """Offline tests for src/transcribe.py."""
 import json
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-# Block the GPU dependency absent in the test environment. Must happen before
-# src.transcribe is first imported.
-sys.modules.setdefault("faster_whisper", MagicMock())
-
-import src.transcribe as _transcribe  # noqa: E402
+import src.transcribe as _transcribe
 
 
 class _FakeOs:
@@ -173,3 +168,56 @@ def test_transcribe_audio_writes_artifacts_filters_blanks_reports_progress_and_r
     assert segments[0]["text"] == "Hola mundo"
     assert [w["word"] for w in words] == ["Hola", "mundo"]
     assert progress_calls == [(5.0, 10.0), (10.0, 10.0)]
+
+
+def test_transcribe_audio_handles_empty_words_list_and_flushes_final_progress(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seg1 = SimpleNamespace(start=0.0, end=0.5, text=" Corto ", words=[])
+    seg2 = SimpleNamespace(start=0.6, end=1.0, text=" Segundo ", words=[])
+    seg3 = SimpleNamespace(start=1.1, end=90.0, text=" Final ", words=[])
+    fake_model = MagicMock()
+    fake_model.transcribe.return_value = (iter([seg1, seg2, seg3]), SimpleNamespace(duration=100.0))
+
+    monkeypatch.setattr(_transcribe, "WhisperModel", MagicMock(return_value=fake_model))
+    monkeypatch.setattr(_transcribe, "_register_windows_cuda_dlls", lambda: None)
+
+    progress_calls: list[tuple[float, float]] = []
+    t_path, w_path = _transcribe.transcribe_audio(
+        tmp_path / "audio.m4a",
+        tmp_path,
+        on_progress=lambda cur, tot: progress_calls.append((cur, tot)),
+    )
+
+    assert len(json.loads(t_path.read_text(encoding="utf-8"))) == 3
+    assert json.loads(w_path.read_text(encoding="utf-8")) == []
+    # seg1 (0%) fires immediately, seg2 (1%) is throttled (< +2%), seg3 (90%) fires, then 100% flush.
+    assert progress_calls == [(0.5, 100.0), (90.0, 100.0), (100.0, 100.0)]
+
+
+def test_transcribe_audio_retranscribes_when_cached_file_is_empty(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "transcript.json").write_text("", encoding="utf-8")
+    (tmp_path / "words.json").write_text("[]", encoding="utf-8")
+
+    fake_model = MagicMock()
+    fake_model.transcribe.return_value = (iter([]), SimpleNamespace(duration=0.0))
+    mock_cls = MagicMock(return_value=fake_model)
+
+    monkeypatch.setattr(_transcribe, "WhisperModel", mock_cls)
+    monkeypatch.setattr(_transcribe, "_register_windows_cuda_dlls", lambda: None)
+
+    progress_calls: list[tuple[float, float]] = []
+    _transcribe.transcribe_audio(
+        tmp_path / "audio.m4a",
+        tmp_path,
+        on_progress=lambda cur, tot: progress_calls.append((cur, tot)),
+    )
+
+    mock_cls.assert_called_once()
+    assert progress_calls == []
+
+
+def test_transcribe_module_does_not_eagerly_bind_whisper_model() -> None:
+    assert _transcribe.WhisperModel is None

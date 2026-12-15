@@ -7,7 +7,12 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
-from src.download import extract_video_id, _local_project_id, download_media
+from src.download import (
+    _local_project_id,
+    download_media,
+    extract_video_id,
+    is_download_cached,
+)
 
 
 def _write_audio_side_effect(size: int = 2048):
@@ -384,3 +389,71 @@ class TestYouTubeDownload:
 
         assert ytdlp_call.kwargs["stdout"] is sys.stderr
         assert ffmpeg_call.kwargs["stdout"] is sys.stderr
+
+    def test_ytdlp_invoked_via_sys_executable_module(self, tmp_path: Path) -> None:
+        url = "https://www.youtube.com/live/LiveId12345"
+
+        with (
+            patch("src.download.PROJECTS_DIR", tmp_path / "proyectos"),
+            patch("src.download.run_cancellable", side_effect=_write_youtube_outputs_side_effect()) as mock_run,
+        ):
+            project_dir, _, _ = download_media(url)
+
+        assert project_dir.name == "LiveId12345"
+        first_cmd = mock_run.call_args_list[0].args[0]
+        assert first_cmd[:3] == [sys.executable, "-m", "yt_dlp"]
+        assert first_cmd[-1] == url
+
+    def test_empty_ytdlp_output_raises_and_cleans_tmp_file(self, tmp_path: Path) -> None:
+        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        projects_root = tmp_path / "proyectos"
+
+        def _empty_ytdlp(cmd, **kwargs):
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"")
+            return MagicMock(returncode=0)
+
+        with (
+            patch("src.download.PROJECTS_DIR", projects_root),
+            patch("src.download.run_cancellable", side_effect=_empty_ytdlp),
+            pytest.raises(RuntimeError, match="valid video file"),
+        ):
+            download_media(url)
+
+        project_dir = projects_root / "dQw4w9WgXcQ"
+        assert not (project_dir / "video.mp4").exists()
+        assert not (project_dir / "video.tmp.mp4").exists()
+
+
+class TestDownloadCacheDetection:
+    def test_url_cache_status_tracks_video_and_audio(self, tmp_path: Path) -> None:
+        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        projects_root = tmp_path / "proyectos"
+        project_dir = projects_root / "dQw4w9WgXcQ"
+
+        with patch("src.download.PROJECTS_DIR", projects_root):
+            assert is_download_cached(url) is False
+
+            project_dir.mkdir(parents=True)
+            (project_dir / "video.mp4").write_bytes(b"video")
+            assert is_download_cached(url, extract_audio=True) is False
+            assert is_download_cached(url, extract_audio=False) is True
+
+            (project_dir / "audio.m4a").write_bytes(b"a" * 2048)
+            assert is_download_cached(url, extract_audio=True) is True
+
+    def test_local_cache_status_detects_modified_source(self, tmp_path: Path) -> None:
+        src = tmp_path / "stream.mp4"
+        src.write_bytes(b"version-1")
+        projects_root = tmp_path / "proyectos"
+
+        with (
+            patch("src.download.PROJECTS_DIR", projects_root),
+            patch("src.download.run_cancellable", side_effect=_write_audio_side_effect()),
+        ):
+            assert is_download_cached(str(src)) is False
+            download_media(str(src))
+            assert is_download_cached(str(src)) is True
+            assert is_download_cached(str(src), extract_audio=False) is True
+
+            src.write_bytes(b"version-2-modified")
+            assert is_download_cached(str(src)) is False

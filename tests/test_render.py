@@ -276,3 +276,104 @@ def test_render_clip_split_warns_when_no_webcam_detected(
 
     assert "falling back to standard layout" in capsys.readouterr().err
     assert ",340,1" in ass_path.read_text(encoding="utf-8")
+
+
+def test_render_clip_standard_layout_skips_webcam_detection_and_uses_blur(tmp_path: Path) -> None:
+    video_path = tmp_path / "source.mp4"
+    video_path.write_bytes(b"fake")
+    ass_path = subtitle_path(tmp_path, 1)
+    out_path = tmp_path / "clips" / "clip_01.mp4"
+
+    def _fake_run(cmd, **kwargs):
+        Path(cmd[-1]).write_bytes(b"rendered-mp4")
+
+    with (
+        patch("src.render.detect_streamer_webcam") as mock_detect,
+        patch("src.render.run_cancellable", side_effect=_fake_run) as mock_run,
+    ):
+        render_clip(
+            video_path,
+            ass_path,
+            out_path,
+            0.0,
+            5.0,
+            [{"word": "hola", "start": 1.0, "end": 1.5}],
+            title="Standard",
+            layout="standard",
+            progress_to_stderr=True,
+        )
+
+    mock_detect.assert_not_called()
+    cmd = mock_run.call_args.args[0]
+    filter_graph = cmd[cmd.index("-filter_complex") + 1]
+    assert "gblur=sigma=6" in filter_graph
+    assert "vstack" not in filter_graph
+    assert mock_run.call_args.kwargs["stdout"] is not None
+    assert ",340,1" in ass_path.read_text(encoding="utf-8")
+
+
+def test_render_clip_split_layout_with_webcam_uses_vstack_and_apostrophe_ass_path(
+    tmp_path: Path,
+) -> None:
+    project_dir = tmp_path / "O'Brien_project"
+    video_path = project_dir / "source.mp4"
+    project_dir.mkdir(parents=True)
+    video_path.write_bytes(b"fake")
+    ass_path = subtitle_path(project_dir, 1)
+    out_path = project_dir / "clips" / "clip_01.mp4"
+
+    def _fake_run(cmd, **kwargs):
+        Path(cmd[-1]).write_bytes(b"rendered-mp4")
+
+    with (
+        patch("src.render.detect_streamer_webcam", return_value=WebcamBox(20, 40, 320, 240)),
+        patch("src.render.run_cancellable", side_effect=_fake_run) as mock_run,
+    ):
+        render_clip(video_path, ass_path, out_path, 0.0, 5.0, [], layout="split")
+
+    cmd = mock_run.call_args.args[0]
+    filter_graph = cmd[cmd.index("-filter_complex") + 1]
+    assert "vstack=inputs=2" in filter_graph
+    assert r"'\\\''" in filter_graph
+    assert ",910,1" in ass_path.read_text(encoding="utf-8")
+
+
+def test_render_clip_cleans_temp_file_when_ffmpeg_fails(tmp_path: Path) -> None:
+    video_path = tmp_path / "source.mp4"
+    video_path.write_bytes(b"fake")
+    ass_path = subtitle_path(tmp_path, 1)
+    out_path = tmp_path / "clips" / "clip_01.mp4"
+
+    def _failing_run(cmd, **kwargs):
+        Path(cmd[-1]).write_bytes(b"partial")
+        raise RuntimeError("ffmpeg boom")
+
+    with (
+        patch("src.render.detect_streamer_webcam", return_value=None),
+        patch("src.render.run_cancellable", side_effect=_failing_run),
+        pytest.raises(RuntimeError, match="ffmpeg boom"),
+    ):
+        render_clip(video_path, ass_path, out_path, 0.0, 5.0, [], layout="standard")
+
+    assert not out_path.exists()
+    assert not out_path.with_name("clip_01.tmp.mp4").exists()
+
+
+def test_build_ass_with_precomputed_word_starts_matches_large_transcript(tmp_path: Path) -> None:
+    words = [
+        {"word": f"w{i}", "start": i * 0.5, "end": i * 0.5 + 0.4}
+        for i in range(500)
+    ]
+    word_starts = [w["start"] for w in words]
+    ass_a = subtitle_path(tmp_path / "a", 1)
+    ass_b = subtitle_path(tmp_path / "b", 1)
+
+    _build_ass(words, 100.2, 105.2, ass_a, title="Slice")
+    _build_ass(words, 100.2, 105.2, ass_b, title="Slice", word_starts=word_starts)
+
+    content = ass_b.read_text(encoding="utf-8")
+    assert ass_a.read_text(encoding="utf-8") == content
+    events = _read_dialogue_events(ass_b)
+    assert len(events) > 1
+    assert "W200" in content
+    assert (0.0, 0.3) in events
