@@ -36,8 +36,10 @@ _CHUNK_TARGET_SEC = 600.0
 _CHUNK_TARGET_CHARS = 9000
 _CHUNK_OVERLAP_SEC = 120.0
 _CHUNK_CUT_SEARCH_SEGMENTS = 10
-# Guided prompts must not yield multi-minute hallucinated clips.
+# Guided and auto modes must not yield multi-minute hallucinated clips.
+_MIN_AUTO_CLIP_SEC = 15.0
 _SAFETY_MAX_CLIP_SEC = 120.0
+_BOUNDARY_DEDUP_PENALTY = 1.5
 _BOUNDARY_EPS = 1.0
 _MAX_ATTEMPTS = 2
 # Asking a chunk for the full-video target bloats the JSON beyond num_ctx.
@@ -129,6 +131,7 @@ def _anchor_quotes_to_words(
     end: float,
     words: list[dict],
     search_window: float = 15.0,
+    word_starts: list[float] | None = None,
 ) -> tuple[float, float]:
     """Map start_quote/end_quote to word timestamps near the LLM's numeric hints.
 
@@ -140,15 +143,21 @@ def _anchor_quotes_to_words(
     if not words:
         return start, end
 
+    starts = word_starts if word_starts is not None else [w["start"] for w in words]
     sq_tokens = [t for t in _strip_punct(start_quote).split() if t]
     eq_tokens = [t for t in _strip_punct(end_quote).split() if t]
 
     def _find_phrase(tokens: list[str], anchor: float, edge: str) -> float | None:
-        key = "start" if edge == "start" else "end"
-        candidates = [
-            w for w in words
-            if abs(w[key] - anchor) <= search_window
-        ]
+        if edge == "start":
+            lo = bisect_left(starts, anchor - search_window)
+            hi = bisect_right(starts, anchor + search_window)
+            candidates = words[lo:hi]
+        else:
+            # Pad lookback by 10s so words starting before the window but ending inside it are included.
+            lo = bisect_left(starts, anchor - search_window - 10.0)
+            hi = bisect_right(starts, anchor + search_window)
+            candidates = [w for w in words[lo:hi] if abs(w["end"] - anchor) <= search_window]
+
         best_ts: float | None = None
         best_dist = float("inf")
         for i in range(len(candidates) - len(tokens) + 1):
@@ -319,6 +328,8 @@ def _snap_to_sentence_boundary(
     start: float,
     end: float,
     words: list[dict],
+    word_starts: list[float] | None = None,
+    word_ends: list[float] | None = None,
 ) -> tuple[float, float]:
     """Snap start/end to natural pause or sentence boundaries with lead/tail padding.
 
@@ -333,13 +344,13 @@ def _snap_to_sentence_boundary(
     if not words:
         return max(0.0, start - _PAD_LEAD), end + _PAD_TAIL
 
-    word_starts = [w["start"] for w in words]
-    word_ends = [w["end"] for w in words]
+    starts = word_starts if word_starts is not None else [w["start"] for w in words]
+    ends = word_ends if word_ends is not None else [w["end"] for w in words]
 
     # --- snap start ---
     snapped_start = start
-    s_lo = bisect_left(word_starts, start - _SNAP_WINDOW)
-    s_hi = bisect_right(word_starts, start)
+    s_lo = bisect_left(starts, start - _SNAP_WINDOW)
+    s_hi = bisect_right(starts, start)
     for i in range(s_hi - 1, s_lo, -1):
         prev = words[i - 1]
         curr = words[i]
@@ -351,8 +362,8 @@ def _snap_to_sentence_boundary(
 
     # --- snap end ---
     snapped_end = end
-    e_lo = bisect_left(word_ends, end)
-    e_hi = bisect_right(word_ends, end + _SNAP_WINDOW)
+    e_lo = bisect_left(ends, end)
+    e_hi = bisect_right(ends, end + _SNAP_WINDOW)
     for i in range(e_lo, e_hi):
         w = words[i]
         ends_sentence = w["word"].rstrip()[-1:] in _SENTENCE_END_PUNCT if w["word"].strip() else False
@@ -366,15 +377,21 @@ def _snap_to_sentence_boundary(
     return final_start, final_end
 
 
+def _dedup_priority(clip: dict) -> tuple[float, bool, float]:
+    # Subtract 1.5 from integer viral_score so an interior clip beats a boundary-truncated
+    # duplicate whenever they are within 1 score point, while a >=2-point advantage still wins.
+    touches_boundary = bool(clip.get("_touches_boundary", False))
+    effective_score = float(clip["viral_score"]) - (_BOUNDARY_DEDUP_PENALTY if touches_boundary else 0.0)
+    return (-effective_score, touches_boundary, float(clip["start"]))
+
+
 def _deduplicate_overlapping_clips(clips: list[dict]) -> list[dict]:
-    """Remove overlapping clips, preferring higher score then non-boundary clips.
+    """Remove overlapping clips, preferring higher score and interior over boundary clips.
 
     Overlap is defined as > _OVERLAP_THRESHOLD of the shorter clip's duration.
+    Complete interior clips beat boundary-truncated clips within 1 viral_score point.
     """
-    clips = sorted(
-        clips,
-        key=lambda c: (-c["viral_score"], c.get("_touches_boundary", False), c["start"]),
-    )
+    clips = sorted(clips, key=_dedup_priority)
     kept: list[dict] = []
     for candidate in clips:
         overlap_found = False
@@ -538,12 +555,13 @@ def _query_ollama(prompt: str, keep_alive: int | str = "5m") -> ClipSelection:
     ) from last_exc
 
 
-def _is_clips_cache_valid(
+def is_clips_cache_valid(
     clips_path: Path,
     meta_path: Path,
     min_score: int,
     max_clips: int | None,
 ) -> bool:
+    """Return True when cached clips.json matches the requested auto-mode parameters."""
     if not (clips_path.exists() and clips_path.stat().st_size > 0):
         return False
     if not meta_path.exists():
@@ -558,6 +576,22 @@ def _is_clips_cache_valid(
         and meta.get("max_clips") == max_clips
         and meta.get("model") == OLLAMA_MODEL
     )
+
+
+def _filter_candidates(
+    candidates: list[dict],
+    *,
+    user_prompt: str | None,
+    min_score: int,
+) -> list[dict]:
+    if user_prompt:
+        return [c for c in candidates if c["start"] < c["end"]]
+    return [
+        c for c in candidates
+        if c["is_self_contained"]
+        and c["viral_score"] >= min_score
+        and c["start"] < c["end"]
+    ]
 
 
 def _write_clips_artifacts(
@@ -593,19 +627,27 @@ def analyze_transcript(
     """Run LLM clip selection (or direct time-range extraction) and write clips.json."""
     clips_path = project_dir / "clips.json"
     meta_path = project_dir / "clips_meta.json"
-    if not force and not user_prompt and _is_clips_cache_valid(
+    if not force and not user_prompt and is_clips_cache_valid(
         clips_path, meta_path, min_score, max_clips
     ):
         return clips_path
 
     words = json.loads(words_path.read_text(encoding="utf-8"))
+    word_starts = [w["start"] for w in words]
+    word_ends = [w["end"] for w in words]
 
     if user_prompt:
         explicit_range = _parse_explicit_time_range(user_prompt)
         if explicit_range is not None:
             start_sec, end_sec = explicit_range
             if words:
-                s, e = _snap_to_sentence_boundary(start_sec, end_sec, words)
+                s, e = _snap_to_sentence_boundary(
+                    start_sec,
+                    end_sec,
+                    words,
+                    word_starts=word_starts,
+                    word_ends=word_ends,
+                )
             else:
                 s, e = start_sec, end_sec
             candidate = ClipCandidate(
@@ -708,28 +750,37 @@ def analyze_transcript(
     if chunks and failed_chunks == total_chunks:
         raise ValueError(f"Ollama returned invalid JSON for all {total_chunks} chunk(s)")
 
-    if user_prompt:
-        valid_clips = [c for c in all_candidates if c["start"] < c["end"]]
-    else:
-        valid_clips = [
-            c for c in all_candidates
-            if c["is_self_contained"] and c["viral_score"] >= min_score
-            and (c["end"] - c["start"]) >= 15
-        ]
+    valid_clips = _filter_candidates(all_candidates, user_prompt=user_prompt, min_score=min_score)
 
     final_clips = []
     for c in valid_clips:
         anchored_start, anchored_end = _anchor_quotes_to_words(
-            c["start_quote"], c["end_quote"], c["start"], c["end"], words
+            c["start_quote"],
+            c["end_quote"],
+            c["start"],
+            c["end"],
+            words,
+            word_starts=word_starts,
         )
-        s, e = _snap_to_sentence_boundary(anchored_start, anchored_end, words)
+        s, e = _snap_to_sentence_boundary(
+            anchored_start,
+            anchored_end,
+            words,
+            word_starts=word_starts,
+            word_ends=word_ends,
+        )
         if s >= e:
             continue
         c["start"] = round(s, 2)
         c["end"] = round(e, 2)
         final_clips.append(c)
 
-    if user_prompt and not allow_long_clip:
+    if not user_prompt:
+        final_clips = [
+            c for c in final_clips
+            if _MIN_AUTO_CLIP_SEC <= (c["end"] - c["start"]) <= _SAFETY_MAX_CLIP_SEC
+        ]
+    elif not allow_long_clip:
         final_clips = [
             c for c in final_clips
             if (c["end"] - c["start"]) <= _SAFETY_MAX_CLIP_SEC
