@@ -126,7 +126,7 @@ class TestOnlyRenderFlag:
 
     def test_render_forwards_title_field(self, tmp_path: Path) -> None:
         _, _, _, mock_render = self._run_main_only_render(tmp_path)
-        assert mock_render.call_args.kwargs["titulo"] == "Test clip"
+        assert mock_render.call_args.kwargs["title"] == "Test clip"
 
     def test_render_falls_back_to_legacy_titulo_field(self, tmp_path: Path) -> None:
         src_video = tmp_path / "myvideo.mp4"
@@ -144,9 +144,11 @@ class TestOnlyRenderFlag:
         ):
             _pipeline.run_pipeline(str(src_video), only_render=True)
 
-        assert mock_render.call_args.kwargs["titulo"] == "Legacy clip"
+        assert mock_render.call_args.kwargs["title"] == "Legacy clip"
 
-    def test_missing_clips_json_raises_before_render(self, tmp_path: Path) -> None:
+    def test_missing_clips_json_exits_with_error_before_render(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
         src_video = tmp_path / "myvideo.mp4"
         src_video.write_bytes(b"fake")
 
@@ -162,10 +164,12 @@ class TestOnlyRenderFlag:
                          return_value=(project_dir, src_video, project_dir / "audio.m4a")),
             patch.object(_pipeline, "render_clip", mock_render),
             patch("sys.argv", argv),
+            pytest.raises(SystemExit) as exc_info,
         ):
-            with pytest.raises(FileNotFoundError, match="clips.json"):
-                _pipeline.main()
+            _pipeline.main()
 
+        assert exc_info.value.code == 1
+        assert "clips.json" in capsys.readouterr().err
         mock_render.assert_not_called()
 
 

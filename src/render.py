@@ -1,3 +1,4 @@
+from bisect import bisect_left
 import os
 from pathlib import Path
 import sys
@@ -25,8 +26,24 @@ _FLICKER_BRIDGE_GAP = 0.30
 _SENTENCE_END_PUNCT = frozenset(".?!")
 
 
-def _subtitle_path(project_dir: Path, clip_index: int) -> Path:
+def subtitle_path(project_dir: Path, clip_index: int) -> Path:
+    """Return the .ass subtitle path for a 1-based clip index."""
     return project_dir / "subtitles" / f"clip_{clip_index:02d}.ass"
+
+
+def _slice_words_in_range(
+    words: list[dict],
+    start_sec: float,
+    end_sec: float,
+    word_starts: list[float] | None = None,
+) -> list[dict]:
+    if not words or start_sec >= end_sec:
+        return []
+    starts = word_starts if word_starts is not None else [w["start"] for w in words]
+    # Look back 10s so words starting before start_sec that overlap into the clip are included.
+    lo = bisect_left(starts, start_sec - 10.0)
+    hi = bisect_left(starts, end_sec)
+    return [w for w in words[lo:hi] if w["end"] > start_sec and w["start"] < end_sec]
 
 
 def _meets_min_duration(start: float, end: float) -> bool:
@@ -80,11 +97,12 @@ def _build_ass(
     start_sec: float,
     end_sec: float,
     ass_path: Path,
-    titulo: str = "",
+    title: str = "",
     margin_v: int = 340,
+    word_starts: list[float] | None = None,
 ) -> None:
     clip_duration = max(0.0, end_sec - start_sec)
-    clip_words = [w for w in words if w["end"] > start_sec and w["start"] < end_sec]
+    clip_words = _slice_words_in_range(words, start_sec, end_sec, word_starts=word_starts)
 
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -100,11 +118,11 @@ Style: HookTitle,Arial Black,62,&H00FFFFFF,&H0000FFFF,&H00000000,&HB0000000,-1,0
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events = []
-    if titulo:
+    if title:
         hook_end = min(3.2, clip_duration)
         if _meets_min_duration(0.0, hook_end):
             events.append(
-                f"Dialogue: 1,0:00:00.00,{_fmt_ass_time(hook_end)},HookTitle,,0,0,0,,{_escape_ass_text(titulo.upper())}"
+                f"Dialogue: 1,0:00:00.00,{_fmt_ass_time(hook_end)},HookTitle,,0,0,0,,{_escape_ass_text(title.upper())}"
             )
 
     # Pre-clamp word timings against the next word so overlapping ASR bounds never stack lines.
@@ -185,10 +203,12 @@ def render_clip(
     start_sec: float,
     end_sec: float,
     words: list[dict],
-    titulo: str = "",
+    title: str = "",
     layout: str = DEFAULT_LAYOUT,
     progress_to_stderr: bool = False,
+    word_starts: list[float] | None = None,
 ) -> None:
+    """Render a vertical 9:16 clip with burned-in ASS subtitles using FFmpeg NVENC."""
     webcam_box: WebcamBox | None = None
     if layout in ("auto", "split"):
         webcam_box = detect_streamer_webcam(video_path, start_sec, end_sec)
@@ -199,7 +219,15 @@ def render_clip(
             )
 
     margin_v = 910 if webcam_box is not None else 340
-    _build_ass(words, start_sec, end_sec, ass_path, titulo=titulo, margin_v=margin_v)
+    _build_ass(
+        words,
+        start_sec,
+        end_sec,
+        ass_path,
+        title=title,
+        margin_v=margin_v,
+        word_starts=word_starts,
+    )
 
     filter_complex = _build_filter_complex(ass_path, webcam_box)
     duration = max(0.5, end_sec - start_sec)

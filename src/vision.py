@@ -4,8 +4,22 @@ from dataclasses import dataclass
 import functools
 from pathlib import Path
 import sys
-import cv2
+from typing import Any
 import numpy as np
+
+from src.config import OUT_WIDTH, SPLIT_TOP_HEIGHT
+
+# Populated lazily on first vision call so CLI startup stays lightweight.
+cv2: Any = None
+
+
+def _get_cv2() -> Any:
+    global cv2
+    if cv2 is None:
+        import cv2 as _cv2
+
+        cv2 = _cv2
+    return cv2
 
 
 @dataclass(frozen=True)
@@ -48,9 +62,10 @@ def _even_coord(value: int) -> int:
 
 
 @functools.lru_cache(maxsize=1)
-def _load_face_cascade() -> cv2.CascadeClassifier:
-    cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-    return cv2.CascadeClassifier(cascade_path)
+def _load_face_cascade() -> Any:
+    cv = _get_cv2()
+    cascade_path = cv.data.haarcascades + "haarcascade_frontalface_default.xml"
+    return cv.CascadeClassifier(cascade_path)
 
 
 def _is_full_screen_face(x: int, y: int, w: int, h: int, vid_w: int, vid_h: int) -> bool:
@@ -88,13 +103,15 @@ def _normalized_crop(gray: np.ndarray, x: int, y: int, w: int, h: int) -> np.nda
     crop = gray[y0:y1, x0:x1]
     if crop.size == 0:
         return np.zeros((_MOTION_CROP_SIZE[1], _MOTION_CROP_SIZE[0]), dtype=np.uint8)
-    return cv2.resize(crop, _MOTION_CROP_SIZE, interpolation=cv2.INTER_AREA)
+    cv = _get_cv2()
+    return cv.resize(crop, _MOTION_CROP_SIZE, interpolation=cv.INTER_AREA)
 
 
 def _has_motion(crops: list[np.ndarray]) -> bool:
     if len(crops) < 2:
         return False
-    diffs = [float(np.mean(cv2.absdiff(prev, curr))) for prev, curr in zip(crops, crops[1:])]
+    cv = _get_cv2()
+    diffs = [float(np.mean(cv.absdiff(prev, curr))) for prev, curr in zip(crops, crops[1:])]
     return float(np.mean(diffs)) >= _STATIC_MOTION_THRESHOLD
 
 
@@ -103,20 +120,22 @@ def detect_streamer_webcam(
     start_sec: float,
     end_sec: float,
     samples: int = 7,
-    target_aspect: float = 1080 / 960,
-    cap: cv2.VideoCapture | None = None,
+    target_aspect: float = OUT_WIDTH / SPLIT_TOP_HEIGHT,
+    cap: Any = None,
 ) -> WebcamBox | None:
+    """Detect a moving PiP streamer webcam box with even pixel coordinates, or None."""
+    cv = _get_cv2()
     owns_cap = cap is None
     if cap is None:
-        cap = cv2.VideoCapture(str(video_path))
+        cap = cv.VideoCapture(str(video_path))
     if not cap.isOpened():
         if owns_cap:
             cap.release()
         return None
 
     try:
-        vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        vid_w = int(cap.get(cv.CAP_PROP_FRAME_WIDTH))
+        vid_h = int(cap.get(cv.CAP_PROP_FRAME_HEIGHT))
         if vid_w < 2 or vid_h < 2:
             return None
 
@@ -134,12 +153,12 @@ def detect_streamer_webcam(
         fullscreen_frames = 0
 
         for ts in timestamps:
-            cap.set(cv2.CAP_PROP_POS_MSEC, float(ts) * 1000.0)
+            cap.set(cv.CAP_PROP_POS_MSEC, float(ts) * 1000.0)
             ok, frame = cap.read()
             if not ok or frame is None:
                 continue
 
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
             frame_idx = len(sampled_frames)
             sampled_frames.append(gray)
             faces = face_cascade.detectMultiScale(

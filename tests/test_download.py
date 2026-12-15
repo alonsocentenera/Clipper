@@ -18,9 +18,13 @@ def _write_audio_side_effect(size: int = 2048):
     return side_effect
 
 
+def _is_ytdlp_cmd(cmd: list[str]) -> bool:
+    return len(cmd) >= 3 and cmd[:3] == [sys.executable, "-m", "yt_dlp"]
+
+
 def _write_youtube_outputs_side_effect(video_size: int = 2048, audio_size: int = 2048):
     def side_effect(cmd, **kwargs):
-        if cmd[0] == "yt-dlp":
+        if _is_ytdlp_cmd(cmd):
             out_idx = cmd.index("-o") + 1
             Path(cmd[out_idx]).write_bytes(b"v" * video_size)
         else:
@@ -329,15 +333,15 @@ class TestYouTubeDownload:
         assert video_path.exists()
         assert audio_path.exists()
 
-        cmd_strings = [str(c) for c in mock_run.call_args_list]
-        assert any("yt-dlp" in c for c in cmd_strings)
-        assert any("ffmpeg" in c for c in cmd_strings)
+        cmds = [c.args[0] for c in mock_run.call_args_list]
+        assert any(_is_ytdlp_cmd(c) for c in cmds)
+        assert any(c[0] == "ffmpeg" for c in cmds)
 
     def test_youtube_audio_uses_aac_fallback_when_copy_empty(self, tmp_path: Path) -> None:
         url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
         def side_effect(cmd, **kwargs):
-            if cmd[0] == "yt-dlp":
+            if _is_ytdlp_cmd(cmd):
                 Path(cmd[cmd.index("-o") + 1]).write_bytes(b"v" * 2048)
             else:
                 Path(cmd[-1]).write_bytes(b"" if "copy" in cmd else b"a" * 2048)
@@ -362,7 +366,7 @@ class TestYouTubeDownload:
         ):
             download_media(url)
 
-        ytdlp_call = next(c for c in mock_run.call_args_list if "yt-dlp" in c.args[0])
+        ytdlp_call = next(c for c in mock_run.call_args_list if _is_ytdlp_cmd(c.args[0]))
         assert ytdlp_call.kwargs["stdout"] is None
 
     def test_ytdlp_stdout_redirected_to_stderr_for_json_progress(self, tmp_path: Path) -> None:
@@ -375,7 +379,7 @@ class TestYouTubeDownload:
             download_media(url, progress_to_stderr=True)
 
         calls = mock_run.call_args_list
-        ytdlp_call = next(c for c in calls if "yt-dlp" in c.args[0])
+        ytdlp_call = next(c for c in calls if _is_ytdlp_cmd(c.args[0]))
         ffmpeg_call = next(c for c in calls if "ffmpeg" in c.args[0])
 
         assert ytdlp_call.kwargs["stdout"] is sys.stderr

@@ -95,29 +95,63 @@ def _local_project_id(file_path: Path) -> str:
     return f"local_{stem}_{digest}"
 
 
-def _sync_local_source_meta(project_dir: Path, video_path: Path) -> None:
+def _source_meta(video_path: Path) -> dict[str, object]:
     st = video_path.stat()
-    current_meta = {
+    return {
         "path": str(video_path),
         "size": st.st_size,
         "mtime_ns": st.st_mtime_ns,
     }
+
+
+def _source_meta_matches(project_dir: Path, video_path: Path) -> bool:
     meta_path = project_dir / "source_meta.json"
-    if meta_path.exists():
-        try:
-            previous_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            previous_meta = None
-        if previous_meta != current_meta:
-            for stale_name in (
-                "audio.m4a",
-                "transcript.json",
-                "words.json",
-                "clips.json",
-                "clips_meta.json",
-            ):
-                (project_dir / stale_name).unlink(missing_ok=True)
+    if not meta_path.exists():
+        return False
+    try:
+        previous_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return previous_meta == _source_meta(video_path)
+
+
+def _sync_local_source_meta(project_dir: Path, video_path: Path) -> None:
+    current_meta = _source_meta(video_path)
+    meta_path = project_dir / "source_meta.json"
+    if meta_path.exists() and not _source_meta_matches(project_dir, video_path):
+        for stale_name in (
+            "audio.m4a",
+            "transcript.json",
+            "words.json",
+            "clips.json",
+            "clips_meta.json",
+        ):
+            (project_dir / stale_name).unlink(missing_ok=True)
     atomic_write_text(meta_path, json.dumps(current_meta, ensure_ascii=False, indent=2))
+
+
+def is_download_cached(source: str, extract_audio: bool = True) -> bool:
+    """Return True when the download/ingestion artifacts for source are already cached."""
+    if not _is_url(source):
+        candidate = Path(source)
+        if not candidate.is_file():
+            return False
+        video_path = candidate.resolve()
+        project_dir = PROJECTS_DIR / _local_project_id(video_path)
+        if not _source_meta_matches(project_dir, video_path):
+            return False
+        if not extract_audio:
+            return True
+        return _has_valid_audio(project_dir / "audio.m4a")
+
+    project_dir = PROJECTS_DIR / extract_video_id(source)
+    video_path = project_dir / "video.mp4"
+    has_video = video_path.exists() and video_path.stat().st_size > 0
+    if not has_video:
+        return False
+    if not extract_audio:
+        return True
+    return _has_valid_audio(project_dir / "audio.m4a")
 
 
 def _ingest_local(
@@ -170,9 +204,10 @@ def download_media(
     if not (video_path.exists() and video_path.stat().st_size > 0):
         tmp_video = project_dir / "video.tmp.mp4"
         try:
+            # Invoke via sys.executable so direct .venv\Scripts\python.exe runs work without venv activation.
             run_cancellable(
                 [
-                    "yt-dlp",
+                    sys.executable, "-m", "yt_dlp",
                     "-f", "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4]",
                     "--merge-output-format", "mp4",
                     "-o", str(tmp_video),

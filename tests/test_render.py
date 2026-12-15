@@ -12,7 +12,7 @@ from src.render import (
     _escape_ass_text,
     _fmt_ass_time,
     _group_subtitle_words,
-    _subtitle_path,
+    subtitle_path,
     render_clip,
 )
 from src.vision import WebcamBox
@@ -74,10 +74,10 @@ def test_escape_ass_text_neutralizes_tags_and_newlines() -> None:
     assert "}" not in escaped
 
 
-def test_build_ass_escapes_titulo_and_words(tmp_path: Path) -> None:
-    ass_path = _subtitle_path(tmp_path, 1)
+def test_build_ass_escapes_title_and_words(tmp_path: Path) -> None:
+    ass_path = subtitle_path(tmp_path, 1)
     words = [{"word": "{bad}\\Nword\n", "start": 0.5, "end": 1.2}]
-    _build_ass(words, 0.0, 5.0, ass_path, titulo="Hook {1}\\NLine\nTwo")
+    _build_ass(words, 0.0, 5.0, ass_path, title="Hook {1}\\NLine\nTwo")
 
     content = ass_path.read_text(encoding="utf-8")
     dialogues = [line for line in content.splitlines() if line.startswith("Dialogue:")]
@@ -88,8 +88,8 @@ def test_build_ass_escapes_titulo_and_words(tmp_path: Path) -> None:
     assert "\\N" not in dialogues[1]
 
 
-def test_subtitle_path_lives_under_project_subtitles_dir(tmp_path: Path) -> None:
-    path = _subtitle_path(tmp_path, 3)
+def testsubtitle_path_lives_under_project_subtitles_dir(tmp_path: Path) -> None:
+    path = subtitle_path(tmp_path, 3)
 
     assert path == tmp_path / "subtitles" / "clip_03.ass"
     assert path.parent != tmp_path / "clips"
@@ -97,7 +97,7 @@ def test_subtitle_path_lives_under_project_subtitles_dir(tmp_path: Path) -> None
 
 def test_build_ass_writes_inside_subtitles_not_clips(tmp_path: Path) -> None:
     project_dir = tmp_path / "proyecto"
-    ass_path = _subtitle_path(project_dir, 2)
+    ass_path = subtitle_path(project_dir, 2)
 
     _build_ass([{"word": "hola", "start": 1.0, "end": 1.5}], 0.0, 5.0, ass_path)
 
@@ -112,9 +112,9 @@ def test_build_ass_clamps_events_within_clip_bounds(tmp_path: Path) -> None:
         {"word": "mid", "start": 7.0, "end": 7.5},
         {"word": "tail", "start": 9.6, "end": 10.4},
     ]
-    ass_path = _subtitle_path(tmp_path, 1)
+    ass_path = subtitle_path(tmp_path, 1)
 
-    _build_ass(words, 5.0, 10.0, ass_path, titulo="Hook")
+    _build_ass(words, 5.0, 10.0, ass_path, title="Hook")
 
     events = _read_dialogue_events(ass_path)
     assert events
@@ -131,7 +131,7 @@ def test_build_ass_drops_short_events_and_residual_tail(tmp_path: Path) -> None:
         {"word": "tiny", "start": 10.5, "end": 10.6},
         {"word": "tail", "start": 14.95, "end": 15.3},
     ]
-    ass_path = _subtitle_path(tmp_path, 1)
+    ass_path = subtitle_path(tmp_path, 1)
 
     _build_ass(words, 10.0, 15.0, ass_path)
 
@@ -140,7 +140,7 @@ def test_build_ass_drops_short_events_and_residual_tail(tmp_path: Path) -> None:
 
 def test_build_ass_keeps_event_exactly_at_min_duration(tmp_path: Path) -> None:
     words = [{"word": "edge", "start": 3.0, "end": 3.15}]
-    ass_path = _subtitle_path(tmp_path, 1)
+    ass_path = subtitle_path(tmp_path, 1)
 
     _build_ass(words, 0.0, 10.0, ass_path)
 
@@ -188,7 +188,7 @@ def test_build_ass_prevents_overlapping_dialogue_intervals(tmp_path: Path) -> No
         {"word": "dos", "start": 0.5, "end": 1.4},
         {"word": "tres", "start": 1.1, "end": 1.8},
     ]
-    ass_path = _subtitle_path(tmp_path, 1)
+    ass_path = subtitle_path(tmp_path, 1)
 
     _build_ass(words, 0.0, 3.0, ass_path)
 
@@ -221,7 +221,7 @@ def test_build_ass_bridges_short_middle_word_without_flicker(tmp_path: Path) -> 
         {"word": "y", "start": 0.42, "end": 0.50},
         {"word": "dos", "start": 0.55, "end": 1.0},
     ]
-    ass_path = _subtitle_path(tmp_path, 1)
+    ass_path = subtitle_path(tmp_path, 1)
 
     _build_ass(words, 0.0, 2.0, ass_path)
 
@@ -231,7 +231,7 @@ def test_build_ass_bridges_short_middle_word_without_flicker(tmp_path: Path) -> 
 def test_render_clip_command_flags_margin_and_atomic_output(tmp_path: Path) -> None:
     video_path = tmp_path / "source.mp4"
     video_path.write_bytes(b"fake")
-    ass_path = _subtitle_path(tmp_path, 1)
+    ass_path = subtitle_path(tmp_path, 1)
     out_path = tmp_path / "clips" / "clip_01.mp4"
     words = [{"word": "hola", "start": 10.2, "end": 10.8}]
 
@@ -242,7 +242,7 @@ def test_render_clip_command_flags_margin_and_atomic_output(tmp_path: Path) -> N
         patch("src.render.detect_streamer_webcam", return_value=WebcamBox(0, 0, 320, 240)),
         patch("src.render.run_cancellable", side_effect=_fake_run) as mock_run,
     ):
-        render_clip(video_path, ass_path, out_path, 10.0, 15.0, words, titulo="Test", layout="auto")
+        render_clip(video_path, ass_path, out_path, 10.0, 15.0, words, title="Test", layout="auto")
 
     cmd = mock_run.call_args.args[0]
     assert cmd.index("-ss") < cmd.index("-i") < cmd.index("-t")
@@ -262,7 +262,7 @@ def test_render_clip_split_warns_when_no_webcam_detected(
 ) -> None:
     video_path = tmp_path / "source.mp4"
     video_path.write_bytes(b"fake")
-    ass_path = _subtitle_path(tmp_path, 1)
+    ass_path = subtitle_path(tmp_path, 1)
     out_path = tmp_path / "clips" / "clip_01.mp4"
 
     def _fake_run(cmd, **kwargs):
