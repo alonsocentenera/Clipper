@@ -336,6 +336,42 @@ class TestJsonProgress:
         assert [e["data"]["current_chunk"] for e in chunk_events] == [1, 2, 3]
         assert all(e["data"]["total_chunks"] == 3 for e in chunk_events)
 
+    def test_transcribe_progress_emitted_when_callback_invoked(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        project_dir = tmp_path / "proyectos" / "test_proj"
+        project_dir.mkdir(parents=True)
+        fake_video = project_dir / "video.mp4"
+        fake_audio = project_dir / "audio.m4a"
+        transcript_path = project_dir / "transcript.json"
+        words_path = project_dir / "words.json"
+        clips_path = project_dir / "clips.json"
+
+        fake_video.write_bytes(b"fake")
+        fake_audio.write_bytes(b"fake")
+        transcript_path.write_text("[]", encoding="utf-8")
+        words_path.write_text(json.dumps(_SAMPLE_WORDS), encoding="utf-8")
+        clips_path.write_text(json.dumps(_SAMPLE_CLIPS), encoding="utf-8")
+
+        def _fake_transcribe(audio_path, proj_dir, on_progress=None):
+            if on_progress is not None:
+                on_progress(30.0, 60.0)
+                on_progress(60.0, 60.0)
+            return transcript_path, words_path
+
+        with (
+            patch.object(_pipeline, "download_media", return_value=(project_dir, fake_video, fake_audio)),
+            patch.object(_pipeline, "transcribe_audio", side_effect=_fake_transcribe),
+            patch.object(_pipeline, "analyze_transcript", return_value=clips_path),
+            patch.object(_pipeline, "render_clip", MagicMock()),
+        ):
+            _pipeline.run_pipeline(str(fake_video), json_progress=True)
+
+        events = _parse_stdout(capsys)
+        t_events = [e for e in events if e["stage"] == "transcribe" and e["status"] == "progress"]
+        assert [e["percent"] for e in t_events] == [50, 100]
+        assert t_events[0]["data"] == {"seconds": 30.0, "total_seconds": 60.0}
+
     def test_render_clip_progress_emitted(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -467,7 +503,7 @@ class TestAnalyzeOnProgress:
         completed_queries = 0
         reported_at_query_count: list[int] = []
 
-        def fake_query(prompt: str) -> ClipSelection:
+        def fake_query(prompt: str, **_kwargs: object) -> ClipSelection:
             nonlocal completed_queries
             completed_queries += 1
             return ClipSelection(clips=[])

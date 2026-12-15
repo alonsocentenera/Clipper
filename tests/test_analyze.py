@@ -3,10 +3,10 @@
 No network, FFmpeg, or Ollama calls are made here.
 """
 import json
-import textwrap
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+import urllib.error
 
 import pytest
 
@@ -131,6 +131,14 @@ class TestSnapToSentenceBoundary:
         _, e = _snap_to_sentence_boundary(10.0, 11.0, WORDS)
         assert e == pytest.approx(12.6 + 0.45)
 
+    def test_snap_end_does_not_overshoot_during_continuous_speech(self) -> None:
+        continuous = [
+            {"word": f"palabra{i}", "start": float(i), "end": i + 0.9}
+            for i in range(10)
+        ]
+        _, e = _snap_to_sentence_boundary(0.0, 3.9, continuous)
+        assert e == pytest.approx(3.9 + 0.45)
+
 
 # ---------------------------------------------------------------------------
 # _deduplicate_overlapping_clips
@@ -230,6 +238,17 @@ class TestChunkTranscript:
         chunks = _chunk_transcript(segments)
 
         assert len(chunks) > 1
+
+    def test_dense_transcript_maintains_minimum_forward_stride(self) -> None:
+        # Each 1s segment is ~120 chars -> hits 9000 chars in ~75s (< 120s overlap window).
+        segments = _make_segments(250, duration=1.0, gap=0.1, text="x" * 105)
+        chunks = _chunk_transcript(segments)
+
+        assert len(chunks) <= 8
+        for prev, curr in zip(chunks, chunks[1:]):
+            # Next chunk must start well past prev[0], at least halfway into prev.
+            prev_mid = prev[len(prev) // 2]["start"]
+            assert curr[0]["start"] >= prev_mid
 
 
 # ---------------------------------------------------------------------------
@@ -926,5 +945,155 @@ class TestClipsCacheInvalidation:
         assert mock_open.call_count == 1
         clips = json.loads(clips_path.read_text(encoding="utf-8"))
         assert clips[0]["title"] == "Auto clip"
+
+
+class TestAnalyzeOptimizationsAndResilience:
+    def test_multi_chunk_keeps_model_alive_until_last_chunk(self, tmp_path: Path) -> None:
+        segments = _make_segments(400)
+        transcript_path = tmp_path / "transcript.json"
+        words_path = tmp_path / "words.json"
+        audio_path = tmp_path / "audio.m4a"
+        transcript_path.write_text(json.dumps(segments), encoding="utf-8")
+        words_path.write_text("[]", encoding="utf-8")
+        audio_path.write_bytes(b"")
+
+        good_resp = _ollama_clips_bytes([])
+        keep_alives: list[object] = []
+
+        def _capture(req, timeout=None):
+            body = json.loads(req.data.decode("utf-8"))
+            keep_alives.append(body["keep_alive"])
+            return _fake_urlopen([good_resp])(req, timeout=timeout)
+
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch("src.analyze.urllib.request.urlopen", side_effect=_capture),
+        ):
+            analyze_transcript(transcript_path, words_path, audio_path, tmp_path, force=True)
+
+        assert len(keep_alives) > 1
+        assert all(v == "5m" for v in keep_alives[:-1])
+        assert keep_alives[-1] == 0
+
+    def test_unloads_ollama_when_later_chunk_aborts_with_connection_error(self, tmp_path: Path) -> None:
+        segments = _make_segments(400)
+        transcript_path = tmp_path / "transcript.json"
+        words_path = tmp_path / "words.json"
+        audio_path = tmp_path / "audio.m4a"
+        transcript_path.write_text(json.dumps(segments), encoding="utf-8")
+        words_path.write_text("[]", encoding="utf-8")
+        audio_path.write_bytes(b"")
+
+        good_resp = _ollama_clips_bytes([])
+        captured_bodies: list[dict] = []
+
+        def _capture(req, timeout=None):
+            body = json.loads(req.data.decode("utf-8"))
+            captured_bodies.append(body)
+            if len(captured_bodies) == 1:
+                return _fake_urlopen([good_resp])(req, timeout=timeout)
+            if body.get("messages") == []:
+                return _fake_urlopen([b"{}"])(req, timeout=timeout)
+            raise urllib.error.URLError("connection lost")
+
+        with (
+            patch("src.analyze._detect_audio_peaks", return_value=set()),
+            patch("src.analyze.time.sleep"),
+            patch("src.analyze.urllib.request.urlopen", side_effect=_capture),
+            pytest.raises(ConnectionError, match="Failed to reach Ollama"),
+        ):
+            analyze_transcript(transcript_path, words_path, audio_path, tmp_path, force=True)
+
+        assert captured_bodies[-1]["messages"] == []
+        assert captured_bodies[-1]["keep_alive"] == 0
+
+    def test_empty_transcript_skips_peak_detection_and_ollama(self, tmp_path: Path) -> None:
+        transcript_path = tmp_path / "transcript.json"
+        words_path = tmp_path / "words.json"
+        audio_path = tmp_path / "audio.m4a"
+        transcript_path.write_text("[]", encoding="utf-8")
+        words_path.write_text("[]", encoding="utf-8")
+        audio_path.write_bytes(b"")
+
+        with (
+            patch("src.analyze._detect_audio_peaks") as mock_peaks,
+            patch("src.analyze.urllib.request.urlopen") as mock_open,
+        ):
+            clips_path = analyze_transcript(transcript_path, words_path, audio_path, tmp_path, force=True)
+
+        mock_peaks.assert_not_called()
+        mock_open.assert_not_called()
+        assert json.loads(clips_path.read_text(encoding="utf-8")) == []
+
+    def test_detect_audio_peaks_streams_blocks_and_handles_odd_trailing_byte(self, tmp_path: Path) -> None:
+        from src.analyze import _detect_audio_peaks
+        import numpy as np
+
+        window_samples = 8000 * 5
+        quiet = np.full(window_samples, 10, dtype=np.int16).tobytes()
+        loud = np.full(window_samples, 20000, dtype=np.int16).tobytes()
+        stream_bytes = quiet + loud + quiet + b"\x01"  # extra odd trailing byte
+
+        class _ChunkedStream:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+                self._pos = 0
+
+            def read(self, n: int) -> bytes:
+                # Simulate short OS pipe reads of at most 17000 bytes
+                chunk = self._data[self._pos:self._pos + min(n, 17000)]
+                self._pos += len(chunk)
+                return chunk
+
+            def close(self) -> None:
+                pass
+
+        fake_proc = MagicMock()
+        fake_proc.stdout = _ChunkedStream(stream_bytes)
+        fake_proc.wait.return_value = 0
+
+        with patch("src.analyze.subprocess.Popen", return_value=fake_proc):
+            peaks = _detect_audio_peaks(tmp_path / "audio.m4a", top_k=1)
+
+        assert peaks == {1}
+
+    def test_ollama_404_fails_fast_without_retry(self) -> None:
+        from src.analyze import _query_ollama
+
+        err = urllib.error.HTTPError("http://localhost:11434/api/chat", 404, "Not Found", {}, BytesIO(b"model missing"))
+        with (
+            patch("src.analyze.urllib.request.urlopen", side_effect=err) as mock_open,
+            pytest.raises(RuntimeError, match="not found"),
+        ):
+            _query_ollama("prompt")
+
+        assert mock_open.call_count == 1
+
+    def test_ollama_500_retries_then_raises_connection_error(self) -> None:
+        from src.analyze import _query_ollama
+
+        def _err(*args, **kwargs):
+            return urllib.error.HTTPError("http://localhost:11434/api/chat", 500, "Server Error", {}, BytesIO(b"boom"))
+
+        with (
+            patch("src.analyze.time.sleep") as mock_sleep,
+            patch("src.analyze.urllib.request.urlopen", side_effect=[_err(), _err()]) as mock_open,
+            pytest.raises(ConnectionError, match="HTTP 500"),
+        ):
+            _query_ollama("prompt")
+
+        assert mock_open.call_count == 2
+        mock_sleep.assert_called_once()
+
+    def test_ollama_missing_message_content_retries_as_invalid_json(self) -> None:
+        from src.analyze import _query_ollama
+
+        bad_shape = json.dumps({"message": {}}).encode()
+        good = json.dumps(_make_valid_ollama_response()).encode()
+
+        with patch("src.analyze.urllib.request.urlopen", side_effect=_fake_urlopen([bad_shape, good])):
+            result = _query_ollama("prompt")
+
+        assert len(result.clips) == 1
 
 

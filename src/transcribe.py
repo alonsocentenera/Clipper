@@ -1,3 +1,5 @@
+from collections.abc import Callable
+import gc
 import json
 import os
 import site
@@ -26,7 +28,11 @@ def _register_windows_cuda_dlls() -> None:
                 os.environ["PATH"] = os.pathsep.join([str(bin_dir), *entries])
 
 
-def transcribe_audio(audio_path: Path, project_dir: Path) -> tuple[Path, Path]:
+def transcribe_audio(
+    audio_path: Path,
+    project_dir: Path,
+    on_progress: Callable[[float, float], None] | None = None,
+) -> tuple[Path, Path]:
     transcript_path = project_dir / "transcript.json"
     words_path = project_dir / "words.json"
 
@@ -39,29 +45,47 @@ def transcribe_audio(audio_path: Path, project_dir: Path) -> tuple[Path, Path]:
         return transcript_path, words_path
 
     _register_windows_cuda_dlls()
-    model = WhisperModel(
-        WHISPER_MODEL,
-        device=WHISPER_DEVICE,
-        compute_type=WHISPER_COMPUTE_TYPE,
-    )
-    segments_gen, _ = model.transcribe(str(audio_path), word_timestamps=True, vad_filter=True)
-
     segments_data = []
     words_data = []
+    model: WhisperModel | None = None
+    try:
+        model = WhisperModel(
+            WHISPER_MODEL,
+            device=WHISPER_DEVICE,
+            compute_type=WHISPER_COMPUTE_TYPE,
+        )
+        segments_gen, info = model.transcribe(str(audio_path), word_timestamps=True, vad_filter=True)
+        total_duration = float(getattr(info, "duration", 0.0) or 0.0)
+        last_reported_pct = -2
 
-    for seg in segments_gen:
-        segments_data.append({
-            "start": round(seg.start, 2),
-            "end": round(seg.end, 2),
-            "text": seg.text.strip(),
-        })
-        if seg.words:
-            for w in seg.words:
-                words_data.append({
-                    "word": w.word.strip(),
-                    "start": round(w.start, 2),
-                    "end": round(w.end, 2),
-                })
+        for seg in segments_gen:
+            segments_data.append({
+                "start": round(seg.start, 2),
+                "end": round(seg.end, 2),
+                "text": seg.text.strip(),
+            })
+            if seg.words:
+                for w in seg.words:
+                    word_text = w.word.strip()
+                    if not word_text:
+                        continue
+                    words_data.append({
+                        "word": word_text,
+                        "start": round(w.start, 2),
+                        "end": round(w.end, 2),
+                    })
+            if on_progress is not None and total_duration > 0:
+                clamped = min(float(seg.end), total_duration)
+                pct = int(clamped / total_duration * 100)
+                if pct >= last_reported_pct + 2:
+                    last_reported_pct = pct
+                    on_progress(clamped, total_duration)
+
+        if on_progress is not None and total_duration > 0 and last_reported_pct < 100:
+            on_progress(total_duration, total_duration)
+    finally:
+        model = None
+        gc.collect()
 
     atomic_write_text(
         transcript_path,

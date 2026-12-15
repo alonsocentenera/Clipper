@@ -108,7 +108,22 @@ def run_pipeline(
             current_stage = "transcribe"
             emit("transcribe", "started", 0, "Transcribing audio")
             _log("2/4 Transcribiendo con Faster-Whisper...", json_progress)
-            transcript_path, words_path = transcribe_audio(audio_path, project_dir)
+
+            def on_transcribe_progress(seconds: float, total_seconds: float) -> None:
+                percent = round(seconds / total_seconds * 100) if total_seconds > 0 else 0
+                emit(
+                    "transcribe",
+                    "progress",
+                    percent,
+                    f"Transcribed {seconds:.0f}s/{total_seconds:.0f}s",
+                    {"seconds": round(seconds, 2), "total_seconds": round(total_seconds, 2)},
+                )
+
+            transcript_path, words_path = transcribe_audio(
+                audio_path,
+                project_dir,
+                on_progress=on_transcribe_progress if json_progress else None,
+            )
             emit("transcribe", "completed", 100, "Transcription completed")
 
             current_stage = "analyze"
