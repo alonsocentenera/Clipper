@@ -40,6 +40,10 @@ def _even(value: int) -> int:
     return max(2, (int(value) // 2) * 2)
 
 
+def _even_coord(value: int) -> int:
+    return max(0, (int(value) // 2) * 2)
+
+
 def _load_face_cascade() -> cv2.CascadeClassifier:
     cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
     return cv2.CascadeClassifier(cascade_path)
@@ -103,7 +107,7 @@ def detect_streamer_webcam(
 
     vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    if vid_w <= 0 or vid_h <= 0:
+    if vid_w < 2 or vid_h < 2:
         cap.release()
         return None
 
@@ -167,11 +171,10 @@ def detect_streamer_webcam(
     cx = fx + fw / 2.0
     cy = fy + fh * 0.62
 
-    x = int(round(cx - box_w / 2.0))
-    y = int(round(cy - box_h / 2.0))
-    w = int(round(min(box_w, vid_w)))
-    h = int(round(min(box_h, vid_h)))
-
-    x = max(0, min(x, vid_w - w))
-    y = max(0, min(y, vid_h - h))
-    return WebcamBox(x=_even(x), y=_even(y), w=_even(w), h=_even(h))
+    max_w = _even(vid_w)
+    max_h = _even(vid_h)
+    w = min(_even(int(round(min(box_w, vid_w)))), max_w)
+    h = min(_even(int(round(min(box_h, vid_h)))), max_h)
+    x = max(0, min(int(round(cx - w / 2.0)), vid_w - w))
+    y = max(0, min(int(round(cy - h / 2.0)), vid_h - h))
+    return WebcamBox(x=_even_coord(x), y=_even_coord(y), w=w, h=h)

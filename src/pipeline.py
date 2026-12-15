@@ -10,6 +10,17 @@ from src.render import _subtitle_path, render_clip
 from src.transcribe import transcribe_audio
 
 
+def _configure_utf8_streams() -> None:
+    """Force UTF-8 on stdio so Windows pipes do not crash or emit ANSI bytes."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def _emit_progress(
     stage: str,
     status: str,
@@ -25,7 +36,7 @@ def _emit_progress(
         "message": message,
         "data": data or {},
     }
-    print(json.dumps(payload, ensure_ascii=False), flush=True)
+    print(json.dumps(payload, ensure_ascii=True), flush=True)
 
 
 def _log(message: str, json_progress: bool) -> None:
@@ -128,9 +139,10 @@ def run_pipeline(
         for idx, clip in enumerate(clips, start=1):
             ass_path = _subtitle_path(project_dir, idx)
             out_path = clips_dir / f"clip_{idx:02d}.mp4"
+            clip_title = clip.get("title") or clip.get("titulo", "")
             _log(
                 f"  -> Clip {idx}: [{clip['start']}s - {clip['end']}s] "
-                f"({clip['viral_score']}/10) {clip.get('titulo', '')}",
+                f"({clip['viral_score']}/10) {clip_title}",
                 json_progress,
             )
             render_clip(
@@ -140,7 +152,7 @@ def run_pipeline(
                 start_sec=clip["start"],
                 end_sec=clip["end"],
                 words=words,
-                titulo=clip.get("titulo", ""),
+                titulo=clip_title,
                 layout=layout,
             )
             output_paths.append(out_path)
@@ -170,6 +182,7 @@ def run_pipeline(
 
 
 def main() -> None:
+    _configure_utf8_streams()
     parser = argparse.ArgumentParser(description="ClipFinder1 - Generador automático de clips verticales")
     parser.add_argument("source", help="URL de YouTube o ruta a un archivo de vídeo local")
     parser.add_argument("--layout", choices=["auto", "split", "standard"], default=DEFAULT_LAYOUT)

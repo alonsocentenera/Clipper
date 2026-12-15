@@ -8,6 +8,7 @@ from src.render import (
     _build_ass,
     _build_filter_complex,
     _escape_ass_path,
+    _escape_ass_text,
     _fmt_ass_time,
     _subtitle_path,
 )
@@ -54,6 +55,34 @@ def test_escape_ass_path_converts_separators_and_escapes_drive_colon() -> None:
 def test_escape_ass_path_keeps_plain_path_intact() -> None:
     escaped = _escape_ass_path(Path("/tmp/subs/subs.ass"))
     assert escaped.endswith("/tmp/subs/subs.ass")
+
+
+def test_escape_ass_path_escapes_single_quotes() -> None:
+    escaped = _escape_ass_path(Path(r"C:\Users\O'Brien\clip.ass"))
+    assert r"'\\\''" in escaped
+    assert "O'Brien" not in escaped
+
+
+def test_escape_ass_text_neutralizes_tags_and_newlines() -> None:
+    escaped = _escape_ass_text("Hola\\Nmundo\n{c&H00&}")
+    assert "\\N" not in escaped
+    assert "\n" not in escaped
+    assert "{" not in escaped
+    assert "}" not in escaped
+
+
+def test_build_ass_escapes_titulo_and_words(tmp_path: Path) -> None:
+    ass_path = _subtitle_path(tmp_path, 1)
+    words = [{"word": "{bad}\\Nword\n", "start": 0.5, "end": 1.2}]
+    _build_ass(words, 0.0, 5.0, ass_path, titulo="Hook {1}\\NLine\nTwo")
+
+    content = ass_path.read_text(encoding="utf-8")
+    dialogues = [line for line in content.splitlines() if line.startswith("Dialogue:")]
+    assert len(dialogues) == 2
+    assert "{1}" not in dialogues[0]
+    assert "\\N" not in dialogues[0]
+    assert "{BAD}" not in dialogues[1]
+    assert "\\N" not in dialogues[1]
 
 
 def test_subtitle_path_lives_under_project_subtitles_dir(tmp_path: Path) -> None:
@@ -121,6 +150,7 @@ def test_build_filter_complex_blurred_background(tmp_path: Path) -> None:
     assert f"scale={OUT_WIDTH}:{OUT_HEIGHT}:force_original_aspect_ratio=increase" in graph
     assert f"crop={OUT_WIDTH}:{OUT_HEIGHT}" in graph
     assert "gblur=sigma=25" in graph
+    assert f"scale={OUT_WIDTH}:{OUT_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2" in graph
     assert "overlay=(W-w)/2:(H-h)/2" in graph
     assert graph.endswith("[outv]")
     assert "vstack" not in graph
@@ -132,6 +162,7 @@ def test_build_filter_complex_split_screen(tmp_path: Path) -> None:
 
     assert f"crop={box.w}:{box.h}:{box.x}:{box.y}" in graph
     assert f"scale={OUT_WIDTH}:{SPLIT_TOP_HEIGHT}:force_original_aspect_ratio=increase" in graph
+    assert r"crop=min(iw\,ih*9/8):ih:(iw-min(iw\,ih*9/8))/2:0" in graph
     assert f"scale={OUT_WIDTH}:{SPLIT_BOTTOM_HEIGHT}" in graph
     assert "[cam][game]vstack=inputs=2" in graph
     assert graph.endswith("[outv]")

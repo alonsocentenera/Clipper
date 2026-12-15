@@ -34,6 +34,12 @@ def _fmt_ass_time(sec: float) -> str:
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
 
+def _escape_ass_text(text: str) -> str:
+    cleaned = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    # Break ASS backslash sequences (\N, \n, \h) and override braces ({...})
+    return cleaned.replace("\\", "\\\u200b").replace("{", "(").replace("}", ")")
+
+
 def _build_ass(
     words: list[dict],
     start_sec: float,
@@ -62,7 +68,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     if titulo:
         hook_end = min(3.2, clip_duration)
         if _meets_min_duration(0.0, hook_end):
-            events.append(f"Dialogue: 1,0:00:00.00,{_fmt_ass_time(hook_end)},HookTitle,,0,0,0,,{titulo.upper()}")
+            events.append(
+                f"Dialogue: 1,0:00:00.00,{_fmt_ass_time(hook_end)},HookTitle,,0,0,0,,{_escape_ass_text(titulo.upper())}"
+            )
 
     # Agrupamos de 3 en 3 palabras resaltando la palabra activa en amarillo eléctrico
     chunk_size = 3
@@ -75,7 +83,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 continue
             parts = []
             for j, item in enumerate(group):
-                txt = item["word"].upper()
+                txt = _escape_ass_text(item["word"].upper())
                 if j == idx:
                     parts.append(r"{\c&H0000FFFF&\fscx115\fscy115}" + txt + r"{\c&H00FFFFFF&\fscx100\fscy100}")
                 else:
@@ -88,7 +96,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def _escape_ass_path(ass_path: Path) -> str:
-    return str(ass_path.resolve()).replace("\\", "/").replace(":", "\\:")
+    return (
+        str(ass_path.resolve())
+        .replace("\\", "/")
+        .replace(":", "\\:")
+        .replace("'", r"'\\\''")
+    )
 
 
 def _build_filter_complex(ass_path: Path, webcam_box: WebcamBox | None) -> str:
@@ -98,15 +111,16 @@ def _build_filter_complex(ass_path: Path, webcam_box: WebcamBox | None) -> str:
             f"[0:v]crop={webcam_box.w}:{webcam_box.h}:{webcam_box.x}:{webcam_box.y},"
             f"scale={OUT_WIDTH}:{SPLIT_TOP_HEIGHT}:force_original_aspect_ratio=increase,"
             f"crop={OUT_WIDTH}:{SPLIT_TOP_HEIGHT}[cam];"
-            f"[0:v]crop=ih*9/8:ih:(iw-ih*9/8)/2:0,"
-            f"scale={OUT_WIDTH}:{SPLIT_BOTTOM_HEIGHT}[game];"
+            f"[0:v]crop=min(iw\\,ih*9/8):ih:(iw-min(iw\\,ih*9/8))/2:0,"
+            f"scale={OUT_WIDTH}:{SPLIT_BOTTOM_HEIGHT}:force_original_aspect_ratio=increase,"
+            f"crop={OUT_WIDTH}:{SPLIT_BOTTOM_HEIGHT}[game];"
             f"[cam][game]vstack=inputs=2,ass='{ass_escaped}'[outv]"
         )
 
     return (
         f"[0:v]scale={OUT_WIDTH}:{OUT_HEIGHT}:force_original_aspect_ratio=increase,"
         f"crop={OUT_WIDTH}:{OUT_HEIGHT},gblur=sigma=25[bg];"
-        f"[0:v]scale={OUT_WIDTH}:-2[fg];"
+        f"[0:v]scale={OUT_WIDTH}:{OUT_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2[fg];"
         f"[bg][fg]overlay=(W-w)/2:(H-h)/2,ass='{ass_escaped}'[outv]"
     )
 

@@ -47,9 +47,24 @@ class TestAnchorQuotesToWords:
         assert s == pytest.approx(10.0)
 
     def test_exact_match_end_quote(self) -> None:
-        # _find_phrase returns the start of the first matching token ("algo" → 14.5)
         _, e = _anchor_quotes_to_words("", "algo nuevo.", 10.0, 15.2, WORDS)
-        assert e == pytest.approx(14.5)
+        assert e == pytest.approx(15.5)
+
+    def test_closest_match_chosen_when_phrase_repeats(self) -> None:
+        words = [
+            {"word": "vale", "start": 1.0, "end": 1.4},
+            {"word": "bien", "start": 1.5, "end": 2.0},
+            {"word": "vale", "start": 10.0, "end": 10.4},
+            {"word": "bien", "start": 10.5, "end": 11.0},
+        ]
+        s, _ = _anchor_quotes_to_words("vale bien", "", 9.5, 20.0, words)
+        assert s == pytest.approx(10.0)
+
+    def test_inverted_anchor_falls_back_to_numeric_bounds(self) -> None:
+        # start_quote matches later than end_quote inside window -> fall back to numeric bounds
+        s, e = _anchor_quotes_to_words("algo nuevo.", "hola amigos", 12.0, 13.0, WORDS)
+        assert s == pytest.approx(12.0)
+        assert e == pytest.approx(13.0)
 
     def test_case_and_punctuation_insensitive(self) -> None:
         s, _ = _anchor_quotes_to_words("HOLA AMIGOS,", "", 10.3, 15.5, WORDS)

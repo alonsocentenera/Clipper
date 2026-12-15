@@ -26,7 +26,7 @@ from src.pipeline import _load_only_render_artifacts  # noqa: E402
 _SAMPLE_CLIPS = [
     {
         "start": 10.0, "end": 45.0, "viral_score": 8,
-        "titulo": "Test clip", "title": "Test clip",
+        "title": "Test clip",
         "topic": "demo", "is_self_contained": True,
     }
 ]
@@ -122,6 +122,28 @@ class TestOnlyRenderFlag:
     def test_render_uses_video_path_returned_by_download(self, tmp_path: Path) -> None:
         _, _, _, mock_render = self._run_main_only_render(tmp_path)
         assert mock_render.call_args.kwargs["video_path"] == tmp_path / "myvideo.mp4"
+
+    def test_render_forwards_title_field(self, tmp_path: Path) -> None:
+        _, _, _, mock_render = self._run_main_only_render(tmp_path)
+        assert mock_render.call_args.kwargs["titulo"] == "Test clip"
+
+    def test_render_falls_back_to_legacy_titulo_field(self, tmp_path: Path) -> None:
+        src_video = tmp_path / "myvideo.mp4"
+        src_video.write_bytes(b"fake")
+        project_dir = tmp_path / "proyectos" / "local_myvideo_abcdef01"
+        project_dir.mkdir(parents=True)
+        legacy_clips = [{"start": 10.0, "end": 45.0, "viral_score": 8, "titulo": "Legacy clip"}]
+        (project_dir / "clips.json").write_text(json.dumps(legacy_clips), encoding="utf-8")
+        (project_dir / "words.json").write_text(json.dumps(_SAMPLE_WORDS), encoding="utf-8")
+
+        mock_render = MagicMock()
+        with (
+            patch.object(_pipeline, "download_media", return_value=(project_dir, src_video, project_dir / "audio.m4a")),
+            patch.object(_pipeline, "render_clip", mock_render),
+        ):
+            _pipeline.run_pipeline(str(src_video), only_render=True)
+
+        assert mock_render.call_args.kwargs["titulo"] == "Legacy clip"
 
     def test_missing_clips_json_raises_before_render(self, tmp_path: Path) -> None:
         src_video = tmp_path / "myvideo.mp4"
@@ -366,6 +388,16 @@ class TestJsonProgress:
             _pipeline.main()
 
         assert mock_download.call_args.kwargs["progress_to_stderr"] is True
+
+    def test_emit_progress_outputs_pure_ascii_for_unicode_payload(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _pipeline._emit_progress("render", "progress", 50, "¡Clip listo! 🎬", {"title": "Canción español"})
+        raw_line = capsys.readouterr().out.strip()
+        assert raw_line.isascii()
+        parsed = json.loads(raw_line)
+        assert parsed["message"] == "¡Clip listo! 🎬"
+        assert parsed["data"]["title"] == "Canción español"
 
     def test_default_mode_keeps_human_readable_output(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

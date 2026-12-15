@@ -100,32 +100,44 @@ def _anchor_quotes_to_words(
 ) -> tuple[float, float]:
     """Map start_quote/end_quote to word timestamps near the LLM's numeric hints.
 
-    Searches case-insensitively with punctuation stripped. Falls back to the
-    numeric timestamps when no token match is found within search_window seconds.
+    Searches case-insensitively with punctuation stripped. Returns the first
+    word's start for start_quote and the last word's end for end_quote, picking
+    the match closest to the anchor timestamp. Falls back to numeric timestamps
+    when no match is found or when anchored bounds would invert.
     """
     if not words:
         return start, end
 
-    sq_tokens = _strip_punct(start_quote).split()
-    eq_tokens = _strip_punct(end_quote).split()
+    sq_tokens = [t for t in _strip_punct(start_quote).split() if t]
+    eq_tokens = [t for t in _strip_punct(end_quote).split() if t]
 
-    def _find_phrase(tokens: list[str], anchor: float) -> float | None:
+    def _find_phrase(tokens: list[str], anchor: float, edge: str) -> float | None:
+        key = "start" if edge == "start" else "end"
         candidates = [
             w for w in words
-            if abs(w["start"] - anchor) <= search_window
+            if abs(w[key] - anchor) <= search_window
         ]
-        for i, w in enumerate(candidates):
+        best_ts: float | None = None
+        best_dist = float("inf")
+        for i in range(len(candidates) - len(tokens) + 1):
             window_words = candidates[i:i + len(tokens)]
-            stripped = [_strip_punct(ww["word"]) for ww in window_words]
+            stripped = [_strip_punct(ww["word"]).strip() for ww in window_words]
             if stripped == tokens:
-                return w["start"]
-        return None
+                ts = window_words[0]["start"] if edge == "start" else window_words[-1]["end"]
+                dist = abs(ts - anchor)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_ts = ts
+        return best_ts
 
-    anchored_start = _find_phrase(sq_tokens, start) if sq_tokens else None
-    anchored_end = _find_phrase(eq_tokens, end) if eq_tokens else None
+    anchored_start = _find_phrase(sq_tokens, start, "start") if sq_tokens else None
+    anchored_end = _find_phrase(eq_tokens, end, "end") if eq_tokens else None
 
-    return (anchored_start if anchored_start is not None else start,
-            anchored_end if anchored_end is not None else end)
+    final_start = anchored_start if anchored_start is not None else start
+    final_end = anchored_end if anchored_end is not None else end
+    if final_start >= final_end:
+        return start, end
+    return final_start, final_end
 
 
 _SENTENCE_END_PUNCT = frozenset(".?!")
@@ -549,6 +561,8 @@ def analyze_transcript(
             c["start_quote"], c["end_quote"], c["start"], c["end"], words
         )
         s, e = _snap_to_sentence_boundary(anchored_start, anchored_end, words)
+        if s >= e:
+            continue
         c["start"] = round(s, 2)
         c["end"] = round(e, 2)
         final_clips.append(c)

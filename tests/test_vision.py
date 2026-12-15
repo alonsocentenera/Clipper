@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from src import vision
-from src.vision import _even, detect_streamer_webcam
+from src.vision import _even, _even_coord, detect_streamer_webcam
 
 
 class _FakeCv2:
@@ -134,3 +134,52 @@ def test_detect_streamer_webcam_accepts_moving_edge_face(install_fake_vision) ->
     install_fake_vision([(60, 60, 140, 160)], frames)
 
     assert detect_streamer_webcam("video.mp4", 0.0, 30.0) is not None
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (10, 10),
+        (11, 10),
+        (2, 2),
+        (1, 0),
+        (0, 0),
+        (-3, 0),
+    ],
+)
+def test_even_coord_allows_zero_and_floors_odd(value: int, expected: int) -> None:
+    assert _even_coord(value) == expected
+
+
+def test_detect_streamer_webcam_keeps_top_left_origin_at_zero(install_fake_vision) -> None:
+    frames = []
+    for offset in range(7):
+        frame = np.zeros((800, 800, 3), dtype=np.uint8)
+        frame[10:50, 10 + offset * 8 : 30 + offset * 8] = 255
+        frames.append(frame)
+    install_fake_vision([(0, 0, 100, 100)], frames, width=800, height=800)
+
+    box = detect_streamer_webcam("video.mp4", 0.0, 30.0)
+    assert box is not None
+    assert box.x == 0
+    assert box.y == 0
+    assert box.x + box.w <= 800
+    assert box.y + box.h <= 800
+
+
+def test_detect_streamer_webcam_stays_within_odd_frame_bounds(install_fake_vision) -> None:
+    frames = []
+    for offset in range(7):
+        frame = np.zeros((801, 801, 3), dtype=np.uint8)
+        frame[670:760, 670 + offset * 10 : 700 + offset * 10] = 255
+        frames.append(frame)
+    install_fake_vision([(660, 660, 140, 140)], frames, width=801, height=801)
+
+    box = detect_streamer_webcam("video.mp4", 0.0, 30.0, target_aspect=0.4)
+    assert box is not None
+    for coord in (box.x, box.y, box.w, box.h):
+        assert coord % 2 == 0
+    assert box.w >= 2 and box.h >= 2
+    assert box.x >= 0 and box.y >= 0
+    assert box.x + box.w <= 801
+    assert box.y + box.h <= 801
