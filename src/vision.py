@@ -1,9 +1,25 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
 from pathlib import Path
-import cv2
+import sys
+from typing import Any
 import numpy as np
+
+from src.config import OUT_WIDTH, SPLIT_TOP_HEIGHT
+
+# Populated lazily on first vision call so CLI startup stays lightweight.
+cv2: Any = None
+
+
+def _get_cv2() -> Any:
+    global cv2
+    if cv2 is None:
+        import cv2 as _cv2
+
+        cv2 = _cv2
+    return cv2
 
 
 @dataclass(frozen=True)
@@ -31,6 +47,7 @@ _PIP_MIN_WIDTH_RATIO = 0.04
 _PIP_MAX_WIDTH_RATIO = 0.22
 _PIP_EDGE_ZONE_RATIO = 0.25
 _MIN_DETECTIONS = 3
+_MIN_FULLSCREEN_VETO_FRAMES = 3
 _MOTION_CROP_SIZE = (64, 64)
 # Haar boxes are stable on posters; real webcam faces move more than this.
 _STATIC_MOTION_THRESHOLD = 2.5
@@ -40,9 +57,15 @@ def _even(value: int) -> int:
     return max(2, (int(value) // 2) * 2)
 
 
-def _load_face_cascade() -> cv2.CascadeClassifier:
-    cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-    return cv2.CascadeClassifier(cascade_path)
+def _even_coord(value: int) -> int:
+    return max(0, (int(value) // 2) * 2)
+
+
+@functools.lru_cache(maxsize=1)
+def _load_face_cascade() -> Any:
+    cv = _get_cv2()
+    cascade_path = cv.data.haarcascades + "haarcascade_frontalface_default.xml"
+    return cv.CascadeClassifier(cascade_path)
 
 
 def _is_full_screen_face(x: int, y: int, w: int, h: int, vid_w: int, vid_h: int) -> bool:
@@ -80,13 +103,15 @@ def _normalized_crop(gray: np.ndarray, x: int, y: int, w: int, h: int) -> np.nda
     crop = gray[y0:y1, x0:x1]
     if crop.size == 0:
         return np.zeros((_MOTION_CROP_SIZE[1], _MOTION_CROP_SIZE[0]), dtype=np.uint8)
-    return cv2.resize(crop, _MOTION_CROP_SIZE, interpolation=cv2.INTER_AREA)
+    cv = _get_cv2()
+    return cv.resize(crop, _MOTION_CROP_SIZE, interpolation=cv.INTER_AREA)
 
 
 def _has_motion(crops: list[np.ndarray]) -> bool:
     if len(crops) < 2:
         return False
-    diffs = [float(np.mean(cv2.absdiff(prev, curr))) for prev, curr in zip(crops, crops[1:])]
+    cv = _get_cv2()
+    diffs = [float(np.mean(cv.absdiff(prev, curr))) for prev, curr in zip(crops, crops[1:])]
     return float(np.mean(diffs)) >= _STATIC_MOTION_THRESHOLD
 
 
@@ -95,49 +120,68 @@ def detect_streamer_webcam(
     start_sec: float,
     end_sec: float,
     samples: int = 7,
-    target_aspect: float = 1080 / 960,
+    target_aspect: float = OUT_WIDTH / SPLIT_TOP_HEIGHT,
+    cap: Any = None,
 ) -> WebcamBox | None:
-    cap = cv2.VideoCapture(str(video_path))
+    """Detect a moving PiP streamer webcam box with even pixel coordinates, or None."""
+    cv = _get_cv2()
+    owns_cap = cap is None
+    if cap is None:
+        cap = cv.VideoCapture(str(video_path))
     if not cap.isOpened():
+        if owns_cap:
+            cap.release()
         return None
 
-    vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    if vid_w <= 0 or vid_h <= 0:
-        cap.release()
-        return None
+    try:
+        vid_w = int(cap.get(cv.CAP_PROP_FRAME_WIDTH))
+        vid_h = int(cap.get(cv.CAP_PROP_FRAME_HEIGHT))
+        if vid_w < 2 or vid_h < 2:
+            return None
 
-    face_cascade = _load_face_cascade()
+        face_cascade = _load_face_cascade()
+        if getattr(face_cascade, "empty", lambda: False)():
+            print(
+                "Warning: OpenCV Haar face cascade failed to load; disabling webcam detection.",
+                file=sys.stderr,
+            )
+            return None
 
-    timestamps = np.linspace(start_sec + 0.5, max(start_sec + 0.6, end_sec - 0.5), samples)
-    detections: list[_FaceSample] = []
-    sampled_frames: list[np.ndarray] = []
+        timestamps = np.linspace(start_sec + 0.5, max(start_sec + 0.6, end_sec - 0.5), samples)
+        detections: list[_FaceSample] = []
+        sampled_frames: list[np.ndarray] = []
+        fullscreen_frames = 0
 
-    for ts in timestamps:
-        cap.set(cv2.CAP_PROP_POS_MSEC, float(ts) * 1000.0)
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            continue
+        for ts in timestamps:
+            cap.set(cv.CAP_PROP_POS_MSEC, float(ts) * 1000.0)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
 
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        frame_idx = len(sampled_frames)
-        sampled_frames.append(gray)
-        faces = face_cascade.detectMultiScale(
-            gray,
-            scaleFactor=1.15,
-            minNeighbors=5,
-            minSize=(int(vid_w * 0.035), int(vid_h * 0.05)),
-        )
+            gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
+            frame_idx = len(sampled_frames)
+            sampled_frames.append(gray)
+            faces = face_cascade.detectMultiScale(
+                gray,
+                scaleFactor=1.15,
+                minNeighbors=5,
+                minSize=(int(vid_w * 0.035), int(vid_h * 0.05)),
+            )
 
-        for (fx, fy, fw, fh) in faces:
-            fx, fy, fw, fh = int(fx), int(fy), int(fw), int(fh)
-            if _is_full_screen_face(fx, fy, fw, fh, vid_w, vid_h):
-                cap.release()
-                return None
-            if _is_pip_candidate(fx, fy, fw, fh, vid_w, vid_h):
-                detections.append(_FaceSample(frame_idx, fx, fy, fw, fh))
-
-    cap.release()
+            frame_has_fullscreen = False
+            for (fx, fy, fw, fh) in faces:
+                fx, fy, fw, fh = int(fx), int(fy), int(fw), int(fh)
+                if _is_full_screen_face(fx, fy, fw, fh, vid_w, vid_h):
+                    frame_has_fullscreen = True
+                elif _is_pip_candidate(fx, fy, fw, fh, vid_w, vid_h):
+                    detections.append(_FaceSample(frame_idx, fx, fy, fw, fh))
+            if frame_has_fullscreen:
+                fullscreen_frames += 1
+                if fullscreen_frames >= _MIN_FULLSCREEN_VETO_FRAMES:
+                    return None
+    finally:
+        if owns_cap:
+            cap.release()
     if len(detections) < _MIN_DETECTIONS:
         return None
 
@@ -167,11 +211,10 @@ def detect_streamer_webcam(
     cx = fx + fw / 2.0
     cy = fy + fh * 0.62
 
-    x = int(round(cx - box_w / 2.0))
-    y = int(round(cy - box_h / 2.0))
-    w = int(round(min(box_w, vid_w)))
-    h = int(round(min(box_h, vid_h)))
-
-    x = max(0, min(x, vid_w - w))
-    y = max(0, min(y, vid_h - h))
-    return WebcamBox(x=_even(x), y=_even(y), w=_even(w), h=_even(h))
+    max_w = _even(vid_w)
+    max_h = _even(vid_h)
+    w = min(_even(int(round(min(box_w, vid_w)))), max_w)
+    h = min(_even(int(round(min(box_h, vid_h)))), max_h)
+    x = max(0, min(int(round(cx - w / 2.0)), vid_w - w))
+    y = max(0, min(int(round(cy - h / 2.0)), vid_h - h))
+    return WebcamBox(x=_even_coord(x), y=_even_coord(y), w=w, h=h)
