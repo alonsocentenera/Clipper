@@ -80,7 +80,17 @@ pub struct ProjectSummary {
     pub clips_dir: String,
     pub updated_at: String,
     pub clip_count: usize,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: u64,
     pub clips: Vec<RenderedClip>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRenameResult {
+    pub id: String,
+    pub title: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

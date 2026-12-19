@@ -135,3 +135,30 @@ export function formatProjectDate(iso: string): string {
   const mm = String(parsed.getMinutes()).padStart(2, "0");
   return `${dd}/${mo}/${yyyy} ${hh}:${mm}`;
 }
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B";
+  }
+
+  const kb = 1024;
+  const mb = kb * 1024;
+  const gb = mb * 1024;
+  const tb = gb * 1024;
+
+  if (bytes < kb) {
+    return `${Math.round(bytes)} B`;
+  }
+  if (bytes < mb) {
+    const val = bytes / kb;
+    return `${val < 10 ? val.toFixed(1) : Math.round(val)} KB`;
+  }
+  if (bytes < gb) {
+    const val = bytes / mb;
+    return `${val < 100 ? val.toFixed(1) : Math.round(val)} MB`;
+  }
+  if (bytes < tb) {
+    return `${(bytes / gb).toFixed(2)} GB`;
+  }
+  return `${(bytes / tb).toFixed(2)} TB`;
+}

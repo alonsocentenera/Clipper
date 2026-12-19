@@ -12,12 +12,12 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::models::{
     EnvironmentStatus, LogLevel, LogStream, PipelineEvent, PipelineLogEvent, PipelineOptions,
-    ProjectSummary,
+    ProjectRenameResult, ProjectSummary,
 };
 use crate::process::{
-    build_pipeline_args, enrich_render_event, format_powershell_command, normalize_explorer_path,
-    now_iso_timestamp, resolve_python_executable, resolve_repo_root, scan_projects, PipelineState,
-    StderrClassifier,
+    build_pipeline_args, delete_project_in_root, enrich_render_event, format_powershell_command,
+    normalize_explorer_path, now_iso_timestamp, rename_project_in_root, resolve_python_executable,
+    resolve_repo_root, scan_projects, PipelineState, StderrClassifier,
 };
 
 const OLLAMA_TAGS_URL: &str = "http://localhost:11434/api/tags";
@@ -529,6 +529,35 @@ pub fn list_projects(app: AppHandle) -> Vec<ProjectSummary> {
     }
 
     projects
+}
+
+#[tauri::command]
+pub fn rename_project(
+    project_id: String,
+    new_title: String,
+) -> Result<ProjectRenameResult, String> {
+    let projects_dir = resolve_repo_root().join("proyectos");
+    rename_project_in_root(&projects_dir, &project_id, &new_title)
+}
+
+#[tauri::command]
+pub async fn delete_project(
+    state: State<'_, PipelineState>,
+    project_id: String,
+) -> Result<(), String> {
+    if state.is_running() {
+        return Err(
+            "No se puede eliminar un proyecto mientras hay un pipeline en ejecución. Espera a que termine o cancélalo primero."
+                .to_string(),
+        );
+    }
+
+    let projects_dir = resolve_repo_root().join("proyectos");
+    tauri::async_runtime::spawn_blocking(move || {
+        delete_project_in_root(&projects_dir, &project_id, false)
+    })
+    .await
+    .map_err(|err| format!("Error interno al eliminar el proyecto: {err}"))?
 }
 
 #[tauri::command]

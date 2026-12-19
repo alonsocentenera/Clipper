@@ -46,7 +46,7 @@ export interface RenderedClip {
   renderedAt: number;
 }
 
-export type ProjectSourceType = "youtube" | "local";
+export type ProjectSourceType = "youtube" | "local" | "unknown";
 
 export type StudioTab = "studio" | "library";
 
@@ -59,7 +59,14 @@ export interface ProjectSummary {
   clipsDir: string;
   updatedAt: string;
   clipCount: number;
+  sizeBytes: number;
   clips: RenderedClip[];
+}
+
+export interface ProjectRenameResult {
+  id: string;
+  title: string;
+  updatedAt: string;
 }
 
 export interface EnvironmentStatus {

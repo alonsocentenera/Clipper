@@ -9,7 +9,12 @@ import { StageStepper } from "./components/StageStepper";
 import { TopBar } from "./components/TopBar";
 import { usePipeline } from "./hooks/usePipeline";
 import { isTauriRuntime, joinPath } from "./lib/format";
-import type { EnvironmentStatus, ProjectSummary, StudioTab } from "./types/pipeline";
+import type {
+  EnvironmentStatus,
+  ProjectRenameResult,
+  ProjectSummary,
+  StudioTab,
+} from "./types/pipeline";
 
 export default function App() {
   const [env, setEnv] = useState<EnvironmentStatus | null>(null);
@@ -119,6 +124,39 @@ export default function App() {
     void handleOpenFolder(joinPath(pipeline.projectDir, "clips"));
   }, [pipeline.projectDir, handleOpenFolder]);
 
+  const handleRenameProject = useCallback(async (projectId: string, newTitle: string) => {
+    if (!isTauriRuntime()) {
+      throw new Error("Renombrar proyectos solo funciona en la app de escritorio Tauri.");
+    }
+    const updated = await invoke<ProjectRenameResult>("rename_project", {
+      projectId,
+      newTitle,
+    });
+    setProjects((prev) => {
+      const next = prev.map((project) =>
+        project.id === updated.id
+          ? { ...project, title: updated.title, updatedAt: updated.updatedAt }
+          : project,
+      );
+      next.sort(
+        (a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id),
+      );
+      return next;
+    });
+  }, []);
+
+  const handleDeleteProject = useCallback(
+    async (projectId: string) => {
+      if (!isTauriRuntime()) {
+        throw new Error("Eliminar proyectos solo funciona en la app de escritorio Tauri.");
+      }
+      await invoke("delete_project", { projectId });
+      setProjects((prev) => prev.filter((project) => project.id !== projectId));
+      await refreshProjects();
+    },
+    [refreshProjects],
+  );
+
   const activeError = uiNotice ?? pipeline.errorMessage;
   const showCancelled = !activeError && pipeline.wasCancelled;
 
@@ -201,8 +239,11 @@ export default function App() {
         <LibraryView
           projects={projects}
           loading={loadingProjects}
+          isRunning={pipeline.isRunning}
           onRefresh={() => void refreshProjects()}
           onOpenFolder={(path) => void handleOpenFolder(path)}
+          onRenameProject={handleRenameProject}
+          onDeleteProject={handleDeleteProject}
         />
       )}
     </div>

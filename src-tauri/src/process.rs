@@ -1,5 +1,7 @@
+use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -7,7 +9,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::models::{LogLevel, PipelineEvent, PipelineOptions, ProjectSummary, RenderedClip};
+use crate::models::{
+    LogLevel, PipelineEvent, PipelineOptions, ProjectRenameResult, ProjectSummary, RenderedClip,
+};
+
+pub const MAX_PROJECT_TITLE_CHARS: usize = 160;
 
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -385,6 +391,198 @@ fn read_json_array(path: &Path) -> Vec<Value> {
     serde_json::from_str::<Vec<Value>>(&content).unwrap_or_default()
 }
 
+pub fn calculate_dir_size(root: &Path) -> u64 {
+    let mut total: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                stack.push(entry.path());
+            } else if file_type.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+
+    total
+}
+
+fn is_likely_youtube_id(project_id: &str) -> bool {
+    project_id.len() == 11
+        && project_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn validate_project_id(project_id: &str) -> Result<(), String> {
+    if project_id.is_empty()
+        || project_id.trim().is_empty()
+        || project_id != project_id.trim()
+        || project_id == "."
+        || project_id == ".."
+        || project_id.contains("..")
+        || project_id.contains('/')
+        || project_id.contains('\\')
+        || project_id.contains(':')
+        || project_id.contains('\0')
+    {
+        return Err("Identificador de proyecto no válido".to_string());
+    }
+
+    let mut components = Path::new(project_id).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(segment)), None) if segment == OsStr::new(project_id) => Ok(()),
+        _ => Err("Identificador de proyecto no válido".to_string()),
+    }
+}
+
+pub fn resolve_project_dir(projects_root: &Path, project_id: &str) -> Result<PathBuf, String> {
+    validate_project_id(project_id)?;
+
+    let canonical_root = fs::canonicalize(projects_root)
+        .map_err(|_| "La carpeta de proyectos no existe".to_string())?;
+    let candidate = projects_root.join(project_id);
+
+    let symlink_meta = fs::symlink_metadata(&candidate)
+        .map_err(|_| format!("No se encontró el proyecto '{project_id}'"))?;
+    if symlink_meta.file_type().is_symlink() {
+        return Err("No se permite operar sobre enlaces simbólicos de proyecto".to_string());
+    }
+    if !symlink_meta.is_dir() {
+        return Err(format!(
+            "La ruta del proyecto '{project_id}' no es una carpeta válida"
+        ));
+    }
+
+    let canonical_target = fs::canonicalize(&candidate)
+        .map_err(|err| format!("No se pudo resolver la carpeta del proyecto: {err}"))?;
+
+    if canonical_target == canonical_root
+        || canonical_target.parent() != Some(canonical_root.as_path())
+    {
+        return Err("Ruta de proyecto fuera del directorio permitido".to_string());
+    }
+
+    Ok(canonical_target)
+}
+
+pub fn rename_project_in_root(
+    projects_root: &Path,
+    project_id: &str,
+    new_title: &str,
+) -> Result<ProjectRenameResult, String> {
+    let trimmed_title = new_title.trim();
+    if trimmed_title.is_empty() {
+        return Err("El título del proyecto no puede estar vacío".to_string());
+    }
+    if trimmed_title.chars().count() > MAX_PROJECT_TITLE_CHARS {
+        return Err(format!(
+            "El título no puede superar los {MAX_PROJECT_TITLE_CHARS} caracteres"
+        ));
+    }
+
+    let project_dir = resolve_project_dir(projects_root, project_id)?;
+    let project_json_path = project_dir.join("project.json");
+    let updated_at = now_iso_timestamp();
+
+    let mut payload = if let Some(mut existing) = read_json_object(&project_json_path) {
+        existing
+            .entry("id".to_string())
+            .or_insert_with(|| Value::String(project_id.to_string()));
+        existing.insert("title".to_string(), Value::String(trimmed_title.to_string()));
+        existing.insert("updated_at".to_string(), Value::String(updated_at.clone()));
+        existing
+    } else {
+        let legacy_source_meta = read_json_object(&project_dir.join("source_meta.json"));
+        let legacy_local_path = legacy_source_meta
+            .as_ref()
+            .and_then(|m| non_empty_string(m.get("path")));
+
+        let (source_type, source) = if let Some(path) = legacy_local_path {
+            ("local", path)
+        } else if project_id.starts_with("local_") {
+            ("local", String::new())
+        } else if is_likely_youtube_id(project_id) {
+            (
+                "youtube",
+                format!("https://www.youtube.com/watch?v={project_id}"),
+            )
+        } else {
+            ("unknown", String::new())
+        };
+
+        let mut map = serde_json::Map::new();
+        map.insert("id".to_string(), Value::String(project_id.to_string()));
+        map.insert("title".to_string(), Value::String(trimmed_title.to_string()));
+        map.insert("source_type".to_string(), Value::String(source_type.to_string()));
+        map.insert("source".to_string(), Value::String(source));
+        map.insert("updated_at".to_string(), Value::String(updated_at.clone()));
+        map
+    };
+
+    // Keep consistent key values even if existing project.json had empty id.
+    if non_empty_string(payload.get("id")).is_none() {
+        payload.insert("id".to_string(), Value::String(project_id.to_string()));
+    }
+
+    let serialized = serde_json::to_string_pretty(&Value::Object(payload))
+        .map_err(|err| format!("No se pudo serializar project.json: {err}"))?;
+
+    let tmp_path = project_dir.join("project.json.tmp");
+    {
+        let mut tmp_file = fs::File::create(&tmp_path)
+            .map_err(|err| format!("No se pudo crear project.json.tmp: {err}"))?;
+        if let Err(err) = tmp_file
+            .write_all(serialized.as_bytes())
+            .and_then(|_| tmp_file.sync_all())
+        {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("No se pudo escribir project.json.tmp: {err}"));
+        }
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, &project_json_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("No se pudo guardar project.json: {err}"));
+    }
+
+    Ok(ProjectRenameResult {
+        id: project_id.to_string(),
+        title: trimmed_title.to_string(),
+        updated_at,
+    })
+}
+
+pub fn delete_project_in_root(
+    projects_root: &Path,
+    project_id: &str,
+    pipeline_running: bool,
+) -> Result<(), String> {
+    if pipeline_running {
+        return Err(
+            "No se puede eliminar un proyecto mientras hay un pipeline en ejecución. Espera a que termine o cancélalo primero."
+                .to_string(),
+        );
+    }
+
+    let project_dir = resolve_project_dir(projects_root, project_id)?;
+    fs::remove_dir_all(&project_dir)
+        .map_err(|err| format!("No se pudo eliminar la carpeta del proyecto: {err}"))?;
+    Ok(())
+}
+
 pub fn scan_projects(projects_root: &Path) -> Vec<ProjectSummary> {
     if !projects_root.is_dir() {
         return Vec::new();
@@ -532,7 +730,7 @@ pub fn scan_projects(projects_root: &Path) -> Vec<ProjectSummary> {
         let source_type = project_meta
             .as_ref()
             .and_then(|m| non_empty_string(m.get("source_type")))
-            .filter(|t| matches!(t.as_str(), "youtube" | "local"))
+            .filter(|t| matches!(t.as_str(), "youtube" | "local" | "unknown"))
             .unwrap_or_else(|| {
                 if legacy_local_path.is_some() || id.starts_with("local_") {
                     "local".to_string()
@@ -552,6 +750,8 @@ pub fn scan_projects(projects_root: &Path) -> Vec<ProjectSummary> {
             .and_then(|m| non_empty_string(m.get("updated_at")))
             .unwrap_or_else(|| format_system_time_iso(latest_time.unwrap_or(UNIX_EPOCH)));
 
+        let size_bytes = calculate_dir_size(&dir);
+
         projects.push(ProjectSummary {
             id,
             title,
@@ -561,6 +761,7 @@ pub fn scan_projects(projects_root: &Path) -> Vec<ProjectSummary> {
             clips_dir: normalize_explorer_path(&clips_dir),
             updated_at,
             clip_count: clips.len(),
+            size_bytes,
             clips,
         });
     }
@@ -1397,5 +1598,219 @@ mod tests {
             local_proj.source.as_deref(),
             Some("C:/Videos/GrabacionOBS_2026.mkv")
         );
+    }
+
+    #[test]
+    fn calculates_project_size_bytes_recursively() {
+        let root = make_temp_projects_root("size");
+        let proj = root.join("SizeVid1234");
+        let clips = proj.join("clips");
+        let nested = proj.join("subs").join("cache");
+        fs::create_dir_all(&clips).expect("create clips");
+        fs::create_dir_all(&nested).expect("create nested");
+
+        let video_bytes = vec![0u8; 4_096];
+        let clip_bytes = vec![1u8; 1_500];
+        let nested_bytes = vec![2u8; 321];
+        let project_json = serde_json::to_string(&json!({
+            "id": "SizeVid1234",
+            "title": "Prueba tamaño",
+            "source_type": "youtube",
+            "updated_at": "2026-12-19T22:00:00Z"
+        }))
+        .unwrap();
+
+        fs::write(proj.join("video.mp4"), &video_bytes).expect("write video");
+        fs::write(clips.join("clip_01.mp4"), &clip_bytes).expect("write clip");
+        fs::write(nested.join("clip_01.ass"), &nested_bytes).expect("write ass");
+        fs::write(proj.join("project.json"), &project_json).expect("write project.json");
+
+        let expected = (video_bytes.len()
+            + clip_bytes.len()
+            + nested_bytes.len()
+            + project_json.len()) as u64;
+
+        let projects = scan_projects(&root);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].size_bytes, expected);
+
+        let serialized = serde_json::to_value(&projects[0]).expect("serialize project");
+        assert_eq!(serialized["sizeBytes"], expected);
+    }
+
+    #[test]
+    fn renames_existing_project_json_preserving_fields() {
+        let root = make_temp_projects_root("rename_existing");
+        let proj = root.join("VidExist123");
+        fs::create_dir_all(&proj).expect("create project");
+        fs::write(
+            proj.join("project.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "VidExist123",
+                "title": "Título original",
+                "source": "https://www.youtube.com/watch?v=VidExist123",
+                "source_type": "youtube",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "custom_flag": true
+            }))
+            .unwrap(),
+        )
+        .expect("write project.json");
+
+        let renamed = rename_project_in_root(&root, "VidExist123", "  Nuevo título épico  ")
+            .expect("rename existing");
+
+        assert_eq!(renamed.id, "VidExist123");
+        assert_eq!(renamed.title, "Nuevo título épico");
+        assert!(renamed.updated_at.ends_with('Z'));
+        assert_ne!(renamed.updated_at, "2026-01-01T00:00:00Z");
+        assert!(!proj.join("project.json.tmp").exists());
+
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(proj.join("project.json")).unwrap()).unwrap();
+        assert_eq!(saved["id"], "VidExist123");
+        assert_eq!(saved["title"], "Nuevo título épico");
+        assert_eq!(saved["source"], "https://www.youtube.com/watch?v=VidExist123");
+        assert_eq!(saved["source_type"], "youtube");
+        assert_eq!(saved["updated_at"], renamed.updated_at);
+        assert_eq!(saved["custom_flag"], true);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renames_legacy_folders_creating_project_json() {
+        let root = make_temp_projects_root("rename_legacy");
+
+        // Legacy YouTube folder without project.json
+        let yt = root.join("sbDNHBtuqs8");
+        fs::create_dir_all(&yt).expect("create yt folder");
+
+        // Legacy local folder with source_meta.json
+        let local = root.join("local_stream_12345678");
+        fs::create_dir_all(&local).expect("create local folder");
+        fs::write(
+            local.join("source_meta.json"),
+            serde_json::to_string(&json!({
+                "path": "C:/Videos/stream.mkv",
+                "size": 100,
+                "mtime_ns": 1
+            }))
+            .unwrap(),
+        )
+        .expect("write source_meta");
+
+        // Legacy folder with unrecognized ID
+        let unknown = root.join("custom_archive");
+        fs::create_dir_all(&unknown).expect("create unknown folder");
+
+        let yt_res =
+            rename_project_in_root(&root, "sbDNHBtuqs8", "Directo clásico").expect("rename yt");
+        let local_res = rename_project_in_root(&root, "local_stream_12345678", "Grabación local")
+            .expect("rename local");
+        let unknown_res =
+            rename_project_in_root(&root, "custom_archive", "Archivo manual").expect("rename misc");
+
+        let yt_json: Value =
+            serde_json::from_str(&fs::read_to_string(yt.join("project.json")).unwrap()).unwrap();
+        assert_eq!(yt_json["id"], "sbDNHBtuqs8");
+        assert_eq!(yt_json["title"], "Directo clásico");
+        assert_eq!(yt_json["source_type"], "youtube");
+        assert_eq!(yt_json["source"], "https://www.youtube.com/watch?v=sbDNHBtuqs8");
+        assert_eq!(yt_json["updated_at"], yt_res.updated_at);
+
+        let local_json: Value =
+            serde_json::from_str(&fs::read_to_string(local.join("project.json")).unwrap()).unwrap();
+        assert_eq!(local_json["id"], "local_stream_12345678");
+        assert_eq!(local_json["title"], "Grabación local");
+        assert_eq!(local_json["source_type"], "local");
+        assert_eq!(local_json["source"], "C:/Videos/stream.mkv");
+        assert_eq!(local_json["updated_at"], local_res.updated_at);
+
+        let unknown_json: Value =
+            serde_json::from_str(&fs::read_to_string(unknown.join("project.json")).unwrap())
+                .unwrap();
+        assert_eq!(unknown_json["id"], "custom_archive");
+        assert_eq!(unknown_json["title"], "Archivo manual");
+        assert_eq!(unknown_json["source_type"], "unknown");
+        assert_eq!(unknown_json["source"], "");
+        assert_eq!(unknown_json["updated_at"], unknown_res.updated_at);
+
+        // Title validation edge cases
+        assert!(rename_project_in_root(&root, "sbDNHBtuqs8", "   ").is_err());
+        let too_long = "á".repeat(MAX_PROJECT_TITLE_CHARS + 1);
+        assert!(rename_project_in_root(&root, "sbDNHBtuqs8", &too_long).is_err());
+        let max_valid = "á".repeat(MAX_PROJECT_TITLE_CHARS);
+        assert!(rename_project_in_root(&root, "sbDNHBtuqs8", &max_valid).is_ok());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deletes_valid_project_folder_and_refuses_while_running() {
+        let root = make_temp_projects_root("delete_valid");
+        let target = root.join("ToDelete123");
+        let sibling = root.join("KeepMe12345");
+        fs::create_dir_all(target.join("clips")).expect("create target");
+        fs::write(target.join("clips").join("clip_01.mp4"), b"data").expect("write target clip");
+        fs::create_dir_all(sibling.join("clips")).expect("create sibling");
+        fs::write(sibling.join("clips").join("clip_01.mp4"), b"keep").expect("write sibling clip");
+
+        let blocked = delete_project_in_root(&root, "ToDelete123", true);
+        assert!(blocked.is_err());
+        assert!(target.exists(), "folder must not be deleted while pipeline runs");
+
+        delete_project_in_root(&root, "ToDelete123", false).expect("delete target");
+        assert!(!target.exists());
+        assert!(sibling.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_path_traversal_project_ids() {
+        let base = make_temp_projects_root("traversal");
+        let projects_root = base.join("proyectos");
+        let outside = base.join("outside_secret");
+        let nested_parent = projects_root.join("a");
+        fs::create_dir_all(nested_parent.join("b")).expect("create nested");
+        fs::create_dir_all(&outside).expect("create outside");
+        fs::write(outside.join("keep.txt"), b"important").expect("write outside file");
+
+        let invalid_ids = [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../",
+            "..\\",
+            "../outside_secret",
+            "..\\outside_secret",
+            "a/b",
+            "a\\b",
+            "foo..bar",
+            "/abs",
+            "C:foo",
+            " valid ",
+        ];
+
+        for bad_id in invalid_ids {
+            assert!(
+                rename_project_in_root(&projects_root, bad_id, "Título válido").is_err(),
+                "rename should reject '{bad_id}'"
+            );
+            assert!(
+                delete_project_in_root(&projects_root, bad_id, false).is_err(),
+                "delete should reject '{bad_id}'"
+            );
+        }
+
+        assert!(projects_root.exists());
+        assert!(outside.join("keep.txt").exists());
+        assert!(nested_parent.join("b").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
