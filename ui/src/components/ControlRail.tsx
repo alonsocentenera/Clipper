@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { FolderOpen, Play, Square, X } from "lucide-react";
+import { useState, type KeyboardEvent } from "react";
+import { FolderOpen, Minus, Play, Plus, Square, X } from "lucide-react";
 import { isYouTubeSource } from "../lib/format";
 import type { LayoutMode, PipelineOptions } from "../types/pipeline";
 
@@ -54,13 +54,53 @@ export function ControlRail({
   const activeLayout =
     LAYOUT_OPTIONS.find((opt) => opt.value === layout) ?? LAYOUT_OPTIONS[0];
 
-  const parsedMaxClips = maxClipsText.trim()
-    ? Number.parseInt(maxClipsText.trim(), 10)
-    : null;
+  const trimmedMaxClips = maxClipsText.trim();
+  const isMaxClipsEmpty = trimmedMaxClips.length === 0;
+  const parsedMaxClips = isMaxClipsEmpty
+    ? null
+    : /^\d+$/.test(trimmedMaxClips)
+      ? Number.parseInt(trimmedMaxClips, 10)
+      : Number.NaN;
   const maxClipsValid =
-    parsedMaxClips === null || (Number.isInteger(parsedMaxClips) && parsedMaxClips >= 1);
+    parsedMaxClips === null ||
+    (Number.isSafeInteger(parsedMaxClips) && parsedMaxClips >= 1);
 
   const canSubmit = trimmedSource.length > 0 && maxClipsValid && !isRunning;
+  const maxClipsDisabled = isRunning || onlyRender;
+  const canDecrementMaxClips =
+    !maxClipsDisabled && parsedMaxClips !== null && maxClipsValid;
+
+  const handleIncrementMaxClips = () => {
+    if (maxClipsDisabled) {
+      return;
+    }
+    if (parsedMaxClips === null || !maxClipsValid) {
+      setMaxClipsText("1");
+      return;
+    }
+    setMaxClipsText(String(parsedMaxClips + 1));
+  };
+
+  const handleDecrementMaxClips = () => {
+    if (maxClipsDisabled || parsedMaxClips === null || !maxClipsValid) {
+      return;
+    }
+    if (parsedMaxClips <= 1) {
+      setMaxClipsText("");
+      return;
+    }
+    setMaxClipsText(String(parsedMaxClips - 1));
+  };
+
+  const handleMaxClipsKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      handleIncrementMaxClips();
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      handleDecrementMaxClips();
+    }
+  };
 
   const handleBrowse = async () => {
     const selected = await onPickFile();
@@ -182,34 +222,79 @@ export function ControlRail({
               <label htmlFor="max-clips-input" className="field-label">
                 Máximo de clips
               </label>
-              <span className="field-hint">Opcional</span>
-            </div>
-            <div className="input-with-clear">
-              <input
-                id="max-clips-input"
-                type="number"
-                className="text-input mono"
-                min={1}
-                step={1}
-                value={maxClipsText}
-                disabled={isRunning || onlyRender}
-                onChange={(e) => setMaxClipsText(e.target.value)}
-                placeholder="Sin límite"
-              />
-              {maxClipsText && (
+              {isMaxClipsEmpty ? (
+                <span className="stepper-status-pill">Sin límite</span>
+              ) : (
                 <button
                   type="button"
-                  className="input-clear-btn"
-                  disabled={isRunning || onlyRender}
+                  className="stepper-reset-btn"
+                  disabled={maxClipsDisabled}
                   onClick={() => setMaxClipsText("")}
-                  aria-label="Limpiar límite de clips"
+                  title="Restablecer a sin límite"
                 >
-                  <X size={12} />
+                  Sin límite
                 </button>
               )}
             </div>
+            <div
+              className={`studio-stepper ${!maxClipsValid ? "invalid" : ""} ${
+                maxClipsDisabled ? "disabled" : ""
+              }`}
+            >
+              <button
+                type="button"
+                className="stepper-btn"
+                disabled={!canDecrementMaxClips}
+                onClick={handleDecrementMaxClips}
+                aria-label="Disminuir máximo de clips"
+                title={
+                  parsedMaxClips === 1
+                    ? "Volver a sin límite"
+                    : "Disminuir en 1"
+                }
+              >
+                <Minus size={13} />
+              </button>
+              <div className="stepper-value-wrap">
+                <input
+                  id="max-clips-input"
+                  type="number"
+                  inputMode="numeric"
+                  className={`stepper-input mono ${!isMaxClipsEmpty ? "has-clear" : ""}`}
+                  min={1}
+                  step={1}
+                  value={maxClipsText}
+                  disabled={maxClipsDisabled}
+                  onChange={(e) => setMaxClipsText(e.target.value)}
+                  onKeyDown={handleMaxClipsKeyDown}
+                  placeholder="Sin límite"
+                />
+                {!isMaxClipsEmpty && (
+                  <button
+                    type="button"
+                    className="stepper-clear-btn"
+                    disabled={maxClipsDisabled}
+                    onClick={() => setMaxClipsText("")}
+                    aria-label="Limpiar límite de clips"
+                    title="Limpiar límite"
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                className="stepper-btn"
+                disabled={maxClipsDisabled}
+                onClick={handleIncrementMaxClips}
+                aria-label="Aumentar máximo de clips"
+                title={isMaxClipsEmpty ? "Establecer en 1" : "Aumentar en 1"}
+              >
+                <Plus size={13} />
+              </button>
+            </div>
             {!maxClipsValid && (
-              <p className="field-hint" style={{ color: "#f87171" }}>
+              <p className="field-hint field-error">
                 Debe ser un número entero mayor o igual a 1.
               </p>
             )}

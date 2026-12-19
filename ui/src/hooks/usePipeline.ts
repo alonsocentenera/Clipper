@@ -3,12 +3,16 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { isTauriRuntime, translateStageMessage } from "../lib/format";
 import type {
+  ConsoleLogEntry,
   PipelineEvent,
+  PipelineLogEvent,
   PipelineOptions,
   RenderedClip,
   StageId,
   StageState,
 } from "../types/pipeline";
+
+const MAX_CONSOLE_LOGS = 5000;
 
 const STAGE_WEIGHTS: Record<StageId, number> = {
   download: 15,
@@ -55,9 +59,29 @@ export function usePipeline() {
   const [projectDir, setProjectDir] = useState<string | null>(null);
   const [clips, setClips] = useState<RenderedClip[]>([]);
   const [elapsedMs, setElapsedMs] = useState(0);
+  const [logs, setLogs] = useState<ConsoleLogEntry[]>([]);
+  const [lastCommand, setLastCommand] = useState<string | null>(null);
 
   const startedAtRef = useRef<number | null>(null);
   const onlyRenderRef = useRef(false);
+  const logIdRef = useRef(0);
+
+  const appendLog = useCallback((entry: PipelineLogEvent) => {
+    logIdRef.current += 1;
+    const item: ConsoleLogEntry = {
+      id: logIdRef.current,
+      ...entry,
+    };
+    if (entry.stream === "command") {
+      setLastCommand(entry.text);
+    }
+    setLogs((prev) => {
+      if (prev.length >= MAX_CONSOLE_LOGS) {
+        return [...prev.slice(prev.length - MAX_CONSOLE_LOGS + 1), item];
+      }
+      return [...prev, item];
+    });
+  }, []);
 
   useEffect(() => {
     if (!isRunning) {
@@ -80,7 +104,8 @@ export function usePipeline() {
     }
 
     let disposed = false;
-    let unlistenFn: (() => void) | null = null;
+    let unlistenEventFn: (() => void) | null = null;
+    let unlistenLogFn: (() => void) | null = null;
 
     const handleEvent = (event: PipelineEvent) => {
       const { stage, status, percent, data } = event;
@@ -233,17 +258,30 @@ export function usePipeline() {
       if (disposed) {
         unlisten();
       } else {
-        unlistenFn = unlisten;
+        unlistenEventFn = unlisten;
+      }
+    });
+
+    listen<PipelineLogEvent>("pipeline-log", (msg) => {
+      appendLog(msg.payload);
+    }).then((unlisten) => {
+      if (disposed) {
+        unlisten();
+      } else {
+        unlistenLogFn = unlisten;
       }
     });
 
     return () => {
       disposed = true;
-      if (unlistenFn) {
-        unlistenFn();
+      if (unlistenEventFn) {
+        unlistenEventFn();
+      }
+      if (unlistenLogFn) {
+        unlistenLogFn();
       }
     };
-  }, []);
+  }, [appendLog]);
 
   const start = useCallback(async (options: PipelineOptions) => {
     if (!isTauriRuntime()) {
@@ -261,6 +299,8 @@ export function usePipeline() {
     setErrorMessage(null);
     setWasCancelled(false);
     setElapsedMs(0);
+    setLogs([]);
+    setLastCommand(null);
     startedAtRef.current = Date.now();
     setStatusMessage("Iniciando pipeline...");
     setIsRunning(true);
@@ -270,12 +310,17 @@ export function usePipeline() {
       await invoke("start_pipeline", { options });
     } catch (err) {
       const msg = typeof err === "string" ? err : err instanceof Error ? err.message : String(err);
+      appendLog({
+        timestamp: new Date().toISOString(),
+        stream: "stderr",
+        text: msg,
+      });
       setErrorMessage(msg);
       setStatusMessage("No se pudo iniciar el pipeline");
       setIsRunning(false);
       setIsCancelling(false);
     }
-  }, []);
+  }, [appendLog]);
 
   const cancel = useCallback(async () => {
     if (!isTauriRuntime()) {
@@ -297,6 +342,11 @@ export function usePipeline() {
     setWasCancelled(false);
   }, []);
 
+  const clearLogs = useCallback(() => {
+    setLogs([]);
+    setLastCommand(null);
+  }, []);
+
   const overallPercent = computeOverallPercent(stages, onlyRenderRun);
 
   return {
@@ -310,8 +360,11 @@ export function usePipeline() {
     projectDir,
     clips,
     elapsedMs,
+    logs,
+    lastCommand,
     start,
     cancel,
     clearError,
+    clearLogs,
   };
 }

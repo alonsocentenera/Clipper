@@ -111,3 +111,14 @@ export function joinPath(base: string, child: string): string {
   const trimmed = base.replace(/[\\/]+$/, "");
   return `${trimmed}${sep}${child}`;
 }
+
+export function formatLogTimestamp(raw: string): string {
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) {
+    return raw.slice(0, 8);
+  }
+  const hh = String(parsed.getHours()).padStart(2, "0");
+  const mm = String(parsed.getMinutes()).padStart(2, "0");
+  const ss = String(parsed.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}

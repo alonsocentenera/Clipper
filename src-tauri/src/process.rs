@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -258,6 +259,69 @@ pub fn normalize_explorer_path(raw: &Path) -> String {
     }
 }
 
+fn needs_powershell_quoting(token: &str) -> bool {
+    if token.is_empty() {
+        return true;
+    }
+    !token.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'/' | b'\\' | b':' | b'=' | b'+')
+    })
+}
+
+pub fn quote_powershell_arg(arg: &str) -> String {
+    if !needs_powershell_quoting(arg) {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "''"))
+}
+
+pub fn format_powershell_command(executable: &Path, args: &[String]) -> String {
+    let exe_str = normalize_explorer_path(executable);
+    let mut parts = Vec::with_capacity(args.len() + 2);
+
+    if needs_powershell_quoting(&exe_str) {
+        parts.push("&".to_string());
+        parts.push(quote_powershell_arg(&exe_str));
+    } else {
+        parts.push(exe_str);
+    }
+
+    for arg in args {
+        parts.push(quote_powershell_arg(arg));
+    }
+
+    parts.join(" ")
+}
+
+pub fn now_iso_timestamp() -> String {
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = duration.as_secs();
+    let millis = duration.subsec_millis();
+
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let hours = secs_of_day / 3_600;
+    let minutes = (secs_of_day % 3_600) / 60;
+    let seconds = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm for UTC calendar dates.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z")
+}
+
 pub fn kill_process_tree(pid: u32) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -463,5 +527,57 @@ mod tests {
         assert!(!normalized.starts_with(r"\\?\"));
         #[cfg(windows)]
         assert_eq!(normalized, r"C:\proyectos\demo\clips");
+    }
+
+    #[test]
+    fn formats_powershell_command_with_safe_quoting() {
+        let exe = Path::new(r"C:\~Espacio\My App\.venv\Scripts\python.exe");
+        let args = vec![
+            "-m".to_string(),
+            "src.pipeline".to_string(),
+            "https://youtube.com/watch?v=abc123&t=42".to_string(),
+            "--layout".to_string(),
+            "auto".to_string(),
+            "--prompt".to_string(),
+            "it's a test $var".to_string(),
+        ];
+
+        let formatted = format_powershell_command(exe, &args);
+        assert_eq!(
+            formatted,
+            r"& 'C:\~Espacio\My App\.venv\Scripts\python.exe' -m src.pipeline 'https://youtube.com/watch?v=abc123&t=42' --layout auto --prompt 'it''s a test $var'"
+        );
+    }
+
+    #[test]
+    fn formats_powershell_command_without_unnecessary_quotes() {
+        let exe = Path::new(r"C:\Clipper\.venv\Scripts\python.exe");
+        let args = vec![
+            "-m".to_string(),
+            "src.pipeline".to_string(),
+            r"C:\Videos\clip_01.mp4".to_string(),
+            "--layout".to_string(),
+            "split".to_string(),
+        ];
+
+        let formatted = format_powershell_command(exe, &args);
+        #[cfg(windows)]
+        assert_eq!(
+            formatted,
+            r"C:\Clipper\.venv\Scripts\python.exe -m src.pipeline C:\Videos\clip_01.mp4 --layout split"
+        );
+    }
+
+    #[test]
+    fn generates_iso_utc_timestamp() {
+        let ts = now_iso_timestamp();
+        assert_eq!(ts.len(), 24);
+        assert!(ts.ends_with('Z'));
+        assert_eq!(&ts[4..5], "-");
+        assert_eq!(&ts[7..8], "-");
+        assert_eq!(&ts[10..11], "T");
+        assert_eq!(&ts[13..14], ":");
+        assert_eq!(&ts[16..17], ":");
+        assert_eq!(&ts[19..20], ".");
     }
 }

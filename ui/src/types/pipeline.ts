@@ -54,3 +54,15 @@ export interface EnvironmentStatus {
   projectRoot: string;
   error: string | null;
 }
+
+export type LogStream = "command" | "stdout" | "stderr" | "system";
+
+export interface PipelineLogEvent {
+  timestamp: string;
+  stream: LogStream;
+  text: string;
+}
+
+export interface ConsoleLogEntry extends PipelineLogEvent {
+  id: number;
+}

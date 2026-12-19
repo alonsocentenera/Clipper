@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AlertCircle, X } from "lucide-react";
 import { ClipGallery } from "./components/ClipGallery";
+import { ConsoleDrawer } from "./components/ConsoleDrawer";
 import { ControlRail } from "./components/ControlRail";
 import { StageStepper } from "./components/StageStepper";
 import { TopBar } from "./components/TopBar";
@@ -141,6 +142,14 @@ export default function App() {
             clips={pipeline.clips}
             isRunning={pipeline.isRunning}
             onOpenClipFolder={(path) => void handleOpenFolder(path)}
+          />
+
+          <ConsoleDrawer
+            logs={pipeline.logs}
+            lastCommand={pipeline.lastCommand}
+            isRunning={pipeline.isRunning}
+            hasError={Boolean(pipeline.errorMessage)}
+            onClear={pipeline.clearLogs}
           />
         </div>
       </div>
