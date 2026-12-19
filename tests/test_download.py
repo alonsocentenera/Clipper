@@ -553,3 +553,24 @@ class TestProjectMetadata:
         assert meta["id"] == "AbCdEf12345"
         assert meta["title"] == "AbCdEf12345"
         assert meta["source_type"] == "youtube"
+
+    def test_write_project_metadata_preserves_resolved_local_path_for_relative_source(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        src = tmp_path / "Clip Local.mp4"
+        src.write_bytes(b"fake-video")
+        monkeypatch.chdir(tmp_path)
+        project_dir = tmp_path / "proyectos" / _local_project_id(src)
+
+        write_project_metadata(
+            project_dir,
+            source=str(src.resolve()),
+            title=src.stem,
+            source_type="local",
+        )
+        write_project_metadata(project_dir, source="Clip Local.mp4")
+
+        meta = json.loads((project_dir / "project.json").read_text(encoding="utf-8"))
+        assert meta["source"] == str(src.resolve())
+        assert meta["title"] == "Clip Local"
+        assert meta["source_type"] == "local"

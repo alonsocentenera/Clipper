@@ -729,3 +729,66 @@ class TestProgressEventsAndCliValidation:
             pytest.raises(FileNotFoundError, match="clips.json"),
         ):
             _pipeline.run_pipeline(str(src_video), only_render=True)
+
+    def test_run_pipeline_only_render_preserves_existing_project_json_title(
+        self, tmp_path: Path
+    ) -> None:
+        project_dir = tmp_path / "proyectos" / "dQw4w9WgXcQ"
+        project_dir.mkdir(parents=True)
+        video_path = project_dir / "video.mp4"
+        video_path.write_bytes(b"fake")
+        (project_dir / "clips.json").write_text("[]", encoding="utf-8")
+        (project_dir / "words.json").write_text("[]", encoding="utf-8")
+        (project_dir / "project.json").write_text(
+            json.dumps(
+                {
+                    "id": project_dir.name,
+                    "title": "Título Original",
+                    "source": "https://youtu.be/dQw4w9WgXcQ",
+                    "source_type": "youtube",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with (
+            patch.object(
+                _pipeline,
+                "download_media",
+                return_value=(project_dir, video_path, project_dir / "audio.m4a"),
+            ),
+            patch.object(_pipeline, "render_clip"),
+        ):
+            _pipeline.run_pipeline("https://youtu.be/dQw4w9WgXcQ", only_render=True)
+
+        meta = json.loads((project_dir / "project.json").read_text(encoding="utf-8"))
+        assert meta["title"] == "Título Original"
+        assert meta["source_type"] == "youtube"
+        assert meta["updated_at"] != "2026-01-01T00:00:00Z"
+
+    def test_run_pipeline_only_render_creates_fallback_project_json_when_missing(
+        self, tmp_path: Path
+    ) -> None:
+        project_dir = tmp_path / "proyectos" / "dQw4w9WgXcQ"
+        project_dir.mkdir(parents=True)
+        video_path = project_dir / "video.mp4"
+        video_path.write_bytes(b"fake")
+        (project_dir / "clips.json").write_text("[]", encoding="utf-8")
+        (project_dir / "words.json").write_text("[]", encoding="utf-8")
+
+        with (
+            patch.object(
+                _pipeline,
+                "download_media",
+                return_value=(project_dir, video_path, project_dir / "audio.m4a"),
+            ),
+            patch.object(_pipeline, "render_clip"),
+        ):
+            _pipeline.run_pipeline("https://youtu.be/dQw4w9WgXcQ", only_render=True)
+
+        meta = json.loads((project_dir / "project.json").read_text(encoding="utf-8"))
+        assert meta["id"] == project_dir.name
+        assert meta["title"] == project_dir.name
+        assert meta["source_type"] == "youtube"
+        assert meta["updated_at"].endswith("Z")

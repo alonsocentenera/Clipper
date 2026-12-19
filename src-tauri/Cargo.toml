@@ -7,6 +7,7 @@ edition = "2021"
 [lib]
 name = "clipper_gui_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+doctest = false
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

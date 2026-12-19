@@ -198,12 +198,18 @@ def write_project_metadata(
     else:
         resolved_title = project_dir.name
 
+    raw_source = source.strip()
+    if resolved_type == "local" and raw_source:
+        candidate = Path(raw_source)
+        if candidate.is_file():
+            raw_source = str(candidate.resolve())
+
     existing_source = (
         existing.get("source").strip()
         if isinstance(existing.get("source"), str) and existing.get("source").strip()
         else None
     )
-    resolved_source = source.strip() or existing_source or ""
+    resolved_source = raw_source or existing_source or ""
 
     payload = {
         "id": project_dir.name,
