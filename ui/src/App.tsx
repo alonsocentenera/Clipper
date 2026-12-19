@@ -4,16 +4,20 @@ import { AlertCircle, X } from "lucide-react";
 import { ClipGallery } from "./components/ClipGallery";
 import { ConsoleDrawer } from "./components/ConsoleDrawer";
 import { ControlRail } from "./components/ControlRail";
+import { LibraryView } from "./components/LibraryView";
 import { StageStepper } from "./components/StageStepper";
 import { TopBar } from "./components/TopBar";
 import { usePipeline } from "./hooks/usePipeline";
 import { isTauriRuntime, joinPath } from "./lib/format";
-import type { EnvironmentStatus } from "./types/pipeline";
+import type { EnvironmentStatus, ProjectSummary, StudioTab } from "./types/pipeline";
 
 export default function App() {
   const [env, setEnv] = useState<EnvironmentStatus | null>(null);
   const [checkingEnv, setCheckingEnv] = useState(false);
   const [uiNotice, setUiNotice] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<StudioTab>("studio");
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [loadingProjects, setLoadingProjects] = useState(false);
 
   const pipeline = usePipeline();
 
@@ -43,9 +47,44 @@ export default function App() {
     }
   }, []);
 
+  const refreshProjects = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      setProjects([]);
+      return;
+    }
+
+    setLoadingProjects(true);
+    try {
+      const list = await invoke<ProjectSummary[]>("list_projects");
+      setProjects(list);
+    } catch (err) {
+      const msg = typeof err === "string" ? err : err instanceof Error ? err.message : String(err);
+      setUiNotice(`No se pudo cargar la biblioteca: ${msg}`);
+    } finally {
+      setLoadingProjects(false);
+    }
+  }, []);
+
   useEffect(() => {
     void refreshEnvironment();
-  }, [refreshEnvironment]);
+    void refreshProjects();
+  }, [refreshEnvironment, refreshProjects]);
+
+  useEffect(() => {
+    if (pipeline.completedRunCount > 0) {
+      void refreshProjects();
+    }
+  }, [pipeline.completedRunCount, refreshProjects]);
+
+  const handleTabChange = useCallback(
+    (tab: StudioTab) => {
+      setActiveTab(tab);
+      if (tab === "library") {
+        void refreshProjects();
+      }
+    },
+    [refreshProjects],
+  );
 
   const handlePickFile = useCallback(async (): Promise<string | null> => {
     if (!isTauriRuntime()) {
@@ -89,9 +128,13 @@ export default function App() {
         env={env}
         checkingEnv={checkingEnv}
         onRefreshEnv={() => void refreshEnvironment()}
+        activeTab={activeTab}
+        onTabChange={handleTabChange}
+        projectCount={projects.length}
+        isRunning={pipeline.isRunning}
       />
 
-      <div className="workstation">
+      <div className={`workstation ${activeTab !== "studio" ? "tab-hidden" : ""}`}>
         <ControlRail
           isRunning={pipeline.isRunning}
           isCancelling={pipeline.isCancelling}
@@ -153,6 +196,15 @@ export default function App() {
           />
         </div>
       </div>
+
+      {activeTab === "library" && (
+        <LibraryView
+          projects={projects}
+          loading={loadingProjects}
+          onRefresh={() => void refreshProjects()}
+          onOpenFolder={(path) => void handleOpenFolder(path)}
+        />
+      )}
     </div>
   );
 }

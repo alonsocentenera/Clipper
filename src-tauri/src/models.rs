@@ -54,6 +54,35 @@ pub struct PipelineLogEvent {
     pub is_ffmpeg_detail: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderedClip {
+    pub index: u32,
+    pub total: u32,
+    pub path: String,
+    pub title: String,
+    pub start: f64,
+    pub end: f64,
+    pub viral_score: Option<f64>,
+    pub topic: Option<String>,
+    pub payoff: Option<String>,
+    pub rendered_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSummary {
+    pub id: String,
+    pub title: String,
+    pub source_type: String,
+    pub source: Option<String>,
+    pub project_dir: String,
+    pub clips_dir: String,
+    pub updated_at: String,
+    pub clip_count: usize,
+    pub clips: Vec<RenderedClip>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvironmentStatus {

@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -6,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::models::{LogLevel, PipelineEvent, PipelineOptions};
+use crate::models::{LogLevel, PipelineEvent, PipelineOptions, ProjectSummary, RenderedClip};
 
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -294,10 +295,8 @@ pub fn format_powershell_command(executable: &Path, args: &[String]) -> String {
     parts.join(" ")
 }
 
-pub fn now_iso_timestamp() -> String {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
+pub fn format_system_time_iso(time: SystemTime) -> String {
+    let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let total_secs = duration.as_secs();
     let millis = duration.subsec_millis();
 
@@ -320,6 +319,254 @@ pub fn now_iso_timestamp() -> String {
     let year = y + if month <= 2 { 1 } else { 0 };
 
     format!("{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z")
+}
+
+pub fn now_iso_timestamp() -> String {
+    format_system_time_iso(SystemTime::now())
+}
+
+fn non_empty_string(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_clip_index(stem: &str) -> Option<u32> {
+    let digits = stem
+        .strip_prefix("clip_")
+        .or_else(|| stem.strip_prefix("CLIP_"))?;
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        digits.parse::<u32>().ok().filter(|&n| n >= 1)
+    } else {
+        None
+    }
+}
+
+fn is_mp4_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+}
+
+fn modified_epoch_ms(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|dur| dur.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn update_latest_time(latest: &mut Option<SystemTime>, path: &Path) {
+    if let Ok(modified) = fs::metadata(path).and_then(|meta| meta.modified()) {
+        match latest {
+            Some(current) if *current >= modified => {}
+            _ => *latest = Some(modified),
+        }
+    }
+}
+
+fn read_json_object(path: &Path) -> Option<serde_json::Map<String, Value>> {
+    let content = fs::read_to_string(path).ok()?;
+    match serde_json::from_str::<Value>(&content).ok()? {
+        Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+fn read_json_array(path: &Path) -> Vec<Value> {
+    let Ok(content) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<Value>>(&content).unwrap_or_default()
+}
+
+pub fn scan_projects(projects_root: &Path) -> Vec<ProjectSummary> {
+    if !projects_root.is_dir() {
+        return Vec::new();
+    }
+
+    let Ok(entries) = fs::read_dir(projects_root) else {
+        return Vec::new();
+    };
+
+    let mut projects = Vec::new();
+
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+
+        let Some(folder_name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if folder_name.starts_with('.') {
+            continue;
+        }
+        let id = folder_name.to_string();
+
+        let clips_dir = dir.join("clips");
+        if !clips_dir.is_dir() {
+            continue;
+        }
+
+        let Ok(clip_entries) = fs::read_dir(&clips_dir) else {
+            continue;
+        };
+
+        let mut clip_files: Vec<(Option<u32>, String, PathBuf)> = Vec::new();
+        for clip_entry in clip_entries.flatten() {
+            let path = clip_entry.path();
+            if !is_mp4_file(&path) {
+                continue;
+            }
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let parsed_index = parse_clip_index(stem);
+            clip_files.push((parsed_index, file_name, path));
+        }
+
+        if clip_files.is_empty() {
+            continue;
+        }
+
+        clip_files.sort_by(|a, b| match (a.0, b.0) {
+            (Some(ai), Some(bi)) => ai.cmp(&bi).then_with(|| a.1.cmp(&b.1)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.1.cmp(&b.1),
+        });
+
+        let project_json_path = dir.join("project.json");
+        let clips_json_path = dir.join("clips.json");
+        let source_meta_path = dir.join("source_meta.json");
+
+        let mut latest_time: Option<SystemTime> = None;
+        update_latest_time(&mut latest_time, &dir);
+        update_latest_time(&mut latest_time, &clips_dir);
+        update_latest_time(&mut latest_time, &project_json_path);
+        update_latest_time(&mut latest_time, &clips_json_path);
+
+        let clips_meta = read_json_array(&clips_json_path);
+        let total = clip_files.len() as u32;
+
+        let mut clips = Vec::with_capacity(clip_files.len());
+        for (pos, (parsed_index, _file_name, path)) in clip_files.into_iter().enumerate() {
+            update_latest_time(&mut latest_time, &path);
+
+            let index = parsed_index.unwrap_or((pos + 1) as u32);
+            let meta_idx = parsed_index
+                .and_then(|n| n.checked_sub(1))
+                .map(|n| n as usize)
+                .unwrap_or(pos);
+            let meta = clips_meta.get(meta_idx).and_then(Value::as_object);
+
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let default_title = if parsed_index.is_some() {
+                format!("Clip {index:02}")
+            } else {
+                stem.to_string()
+            };
+
+            let title = meta
+                .and_then(|m| non_empty_string(m.get("title")).or_else(|| non_empty_string(m.get("titulo"))))
+                .unwrap_or(default_title);
+            let start = meta
+                .and_then(|m| m.get("start"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let end = meta
+                .and_then(|m| m.get("end"))
+                .and_then(Value::as_f64)
+                .unwrap_or(start);
+            let viral_score = meta.and_then(|m| {
+                m.get("viral_score")
+                    .or_else(|| m.get("score"))
+                    .or_else(|| m.get("puntuacion"))
+                    .and_then(Value::as_f64)
+            });
+            let topic = meta.and_then(|m| non_empty_string(m.get("topic")));
+            let payoff = meta.and_then(|m| non_empty_string(m.get("payoff")));
+
+            clips.push(RenderedClip {
+                index,
+                total,
+                path: normalize_explorer_path(&path),
+                title,
+                start,
+                end,
+                viral_score,
+                topic,
+                payoff,
+                rendered_at: modified_epoch_ms(&path),
+            });
+        }
+
+        let project_meta = read_json_object(&project_json_path);
+        let legacy_source_meta = read_json_object(&source_meta_path);
+
+        let legacy_local_path = legacy_source_meta
+            .as_ref()
+            .and_then(|m| non_empty_string(m.get("path")));
+        let legacy_local_stem = legacy_local_path
+            .as_deref()
+            .and_then(|p| Path::new(p).file_stem().and_then(|s| s.to_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let source = project_meta
+            .as_ref()
+            .and_then(|m| non_empty_string(m.get("source")))
+            .or_else(|| legacy_local_path.clone());
+
+        let source_type = project_meta
+            .as_ref()
+            .and_then(|m| non_empty_string(m.get("source_type")))
+            .filter(|t| matches!(t.as_str(), "youtube" | "local"))
+            .unwrap_or_else(|| {
+                if legacy_local_path.is_some() || id.starts_with("local_") {
+                    "local".to_string()
+                } else {
+                    "youtube".to_string()
+                }
+            });
+
+        let title = project_meta
+            .as_ref()
+            .and_then(|m| non_empty_string(m.get("title")))
+            .or(legacy_local_stem)
+            .unwrap_or_else(|| id.clone());
+
+        let updated_at = project_meta
+            .as_ref()
+            .and_then(|m| non_empty_string(m.get("updated_at")))
+            .unwrap_or_else(|| format_system_time_iso(latest_time.unwrap_or(UNIX_EPOCH)));
+
+        projects.push(ProjectSummary {
+            id,
+            title,
+            source_type,
+            source,
+            project_dir: normalize_explorer_path(&dir),
+            clips_dir: normalize_explorer_path(&clips_dir),
+            updated_at,
+            clip_count: clips.len(),
+            clips,
+        });
+    }
+
+    projects.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+    projects
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1002,5 +1249,153 @@ mod tests {
         // Subsequent normal line after traceback ends should classify as Info again.
         let after = classifier.classify("[download] Destination: clip.mp4");
         assert_eq!(after.level, LogLevel::Info);
+    }
+
+    fn make_temp_projects_root(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "clipper_scan_{label}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&root).expect("create temp root");
+        root
+    }
+
+    #[test]
+    fn scans_projects_with_project_json_and_clips_metadata() {
+        let root = make_temp_projects_root("meta");
+
+        // Newer project with project.json and out-of-order clip numbers (clip_02 vs clip_10)
+        let newer = root.join("NewVid12345");
+        let newer_clips = newer.join("clips");
+        fs::create_dir_all(&newer_clips).expect("create newer clips");
+        fs::write(newer_clips.join("clip_10.mp4"), b"mp4").expect("write clip 10");
+        fs::write(newer_clips.join("clip_02.mp4"), b"mp4").expect("write clip 02");
+        fs::write(newer_clips.join("notes.txt"), b"ignore").expect("write txt");
+        fs::write(
+            newer.join("project.json"),
+            serde_json::to_string(&json!({
+                "id": "NewVid12345",
+                "title": "Directo épico de prueba",
+                "source": "https://www.youtube.com/watch?v=NewVid12345",
+                "source_type": "youtube",
+                "updated_at": "2026-12-19T22:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .expect("write project.json");
+
+        let mut clips_meta = vec![json!({}); 10];
+        clips_meta[1] = json!({
+            "title": "Clip dos",
+            "start": 10.5,
+            "end": 35.0,
+            "viral_score": 8.5,
+            "topic": "gaming",
+            "payoff": "clutch final"
+        });
+        clips_meta[9] = json!({
+            "titulo": "Clip diez",
+            "start": 120.0,
+            "end": 165.5,
+            "puntuacion": 9,
+            "topic": "humor"
+        });
+        fs::write(newer.join("clips.json"), serde_json::to_string(&clips_meta).unwrap())
+            .expect("write clips.json");
+
+        // Older project
+        let older = root.join("OldVid67890");
+        fs::create_dir_all(older.join("clips")).expect("create older clips");
+        fs::write(older.join("clips").join("clip_01.mp4"), b"mp4").expect("write clip 01");
+        fs::write(
+            older.join("project.json"),
+            serde_json::to_string(&json!({
+                "id": "OldVid67890",
+                "title": "Vídeo anterior",
+                "source": "https://youtu.be/OldVid67890",
+                "source_type": "youtube",
+                "updated_at": "2026-12-18T10:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .expect("write older project.json");
+
+        // Folder with zero mp4 clips must be excluded
+        let empty_proj = root.join("EmptyProj11");
+        fs::create_dir_all(empty_proj.join("clips")).expect("create empty clips");
+        fs::write(empty_proj.join("clips").join("clip_01.ass"), b"sub").expect("write ass");
+
+        let projects = scan_projects(&root);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].id, "NewVid12345");
+        assert_eq!(projects[0].title, "Directo épico de prueba");
+        assert_eq!(projects[0].source_type, "youtube");
+        assert_eq!(projects[0].clip_count, 2);
+        assert_eq!(projects[0].clips[0].index, 2);
+        assert_eq!(projects[0].clips[0].title, "Clip dos");
+        assert_eq!(projects[0].clips[0].start, 10.5);
+        assert_eq!(projects[0].clips[0].end, 35.0);
+        assert_eq!(projects[0].clips[0].viral_score, Some(8.5));
+        assert_eq!(projects[0].clips[0].topic.as_deref(), Some("gaming"));
+        assert_eq!(projects[0].clips[0].payoff.as_deref(), Some("clutch final"));
+        assert_eq!(projects[0].clips[1].index, 10);
+        assert_eq!(projects[0].clips[1].title, "Clip diez");
+        assert_eq!(projects[0].clips[1].viral_score, Some(9.0));
+        assert_eq!(projects[1].id, "OldVid67890");
+    }
+
+    #[test]
+    fn scans_legacy_projects_without_project_json() {
+        let root = make_temp_projects_root("legacy");
+
+        // Legacy YouTube folder (no project.json, no source_meta.json)
+        let yt = root.join("sbDNHBtuqs8");
+        fs::create_dir_all(yt.join("clips")).expect("create yt clips");
+        fs::write(yt.join("clips").join("clip_01.mp4"), b"mp4").expect("write yt clip");
+
+        // Legacy local folder with source_meta.json
+        let local = root.join("local_my_stream_abcd1234");
+        fs::create_dir_all(local.join("clips")).expect("create local clips");
+        fs::write(local.join("clips").join("clip_01.mp4"), b"mp4").expect("write local clip");
+        fs::write(
+            local.join("source_meta.json"),
+            serde_json::to_string(&json!({
+                "path": "C:/Videos/GrabacionOBS_2026.mkv",
+                "size": 123456,
+                "mtime_ns": 999
+            }))
+            .unwrap(),
+        )
+        .expect("write source_meta.json");
+
+        let projects = scan_projects(&root);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(projects.len(), 2);
+
+        let yt_proj = projects.iter().find(|p| p.id == "sbDNHBtuqs8").expect("yt project");
+        assert_eq!(yt_proj.title, "sbDNHBtuqs8");
+        assert_eq!(yt_proj.source_type, "youtube");
+        assert_eq!(yt_proj.source, None);
+        assert_eq!(yt_proj.clips[0].title, "Clip 01");
+        assert!(yt_proj.updated_at.ends_with('Z'));
+
+        let local_proj = projects
+            .iter()
+            .find(|p| p.id == "local_my_stream_abcd1234")
+            .expect("local project");
+        assert_eq!(local_proj.title, "GrabacionOBS_2026");
+        assert_eq!(local_proj.source_type, "local");
+        assert_eq!(
+            local_proj.source.as_deref(),
+            Some("C:/Videos/GrabacionOBS_2026.mkv")
+        );
     }
 }

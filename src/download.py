@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from pathlib import Path
 import hashlib
 import json
@@ -154,6 +155,81 @@ def is_download_cached(source: str, extract_audio: bool = True) -> bool:
     return _has_valid_audio(project_dir / "audio.m4a")
 
 
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _read_project_metadata(project_dir: Path) -> dict[str, object]:
+    meta_path = project_dir / "project.json"
+    if not meta_path.is_file():
+        return {}
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def write_project_metadata(
+    project_dir: Path,
+    *,
+    source: str,
+    title: str | None = None,
+    source_type: str | None = None,
+) -> Path:
+    """Persist atomic project.json metadata, preserving existing title when not provided."""
+    project_dir.mkdir(parents=True, exist_ok=True)
+    existing = _read_project_metadata(project_dir)
+
+    resolved_type = source_type or ("youtube" if _is_url(source) else "local")
+    cleaned_title = title.strip() if isinstance(title, str) and title.strip() else None
+    existing_title = (
+        existing.get("title").strip()
+        if isinstance(existing.get("title"), str) and existing.get("title").strip()
+        else None
+    )
+
+    if cleaned_title:
+        resolved_title = cleaned_title
+    elif existing_title:
+        resolved_title = existing_title
+    elif resolved_type == "local" and source.strip():
+        resolved_title = Path(source).stem or project_dir.name
+    else:
+        resolved_title = project_dir.name
+
+    existing_source = (
+        existing.get("source").strip()
+        if isinstance(existing.get("source"), str) and existing.get("source").strip()
+        else None
+    )
+    resolved_source = source.strip() or existing_source or ""
+
+    payload = {
+        "id": project_dir.name,
+        "title": resolved_title,
+        "source": resolved_source,
+        "source_type": resolved_type,
+        "updated_at": _utc_now_iso(),
+    }
+    meta_path = project_dir / "project.json"
+    atomic_write_text(meta_path, json.dumps(payload, ensure_ascii=False, indent=2))
+    return meta_path
+
+
+def _read_printed_title(title_file: Path) -> str | None:
+    if not title_file.is_file():
+        return None
+    try:
+        for line in title_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            cleaned = line.strip()
+            if cleaned and cleaned.upper() != "NA":
+                return cleaned
+    except OSError:
+        return None
+    return None
+
+
 def _ingest_local(
     source: Path,
     progress_to_stderr: bool = False,
@@ -165,6 +241,12 @@ def _ingest_local(
     project_dir.mkdir(parents=True, exist_ok=True)
 
     _sync_local_source_meta(project_dir, video_path)
+    write_project_metadata(
+        project_dir,
+        source=str(video_path),
+        title=video_path.stem,
+        source_type="local",
+    )
     audio_path = project_dir / "audio.m4a"
 
     if extract_audio and not _has_valid_audio(audio_path):
@@ -200,16 +282,23 @@ def download_media(
     video_path = project_dir / "video.mp4"
     audio_path = project_dir / "audio.m4a"
     stdout_target = sys.stderr if progress_to_stderr else None
+    fetched_title: str | None = None
 
     if not (video_path.exists() and video_path.stat().st_size > 0):
         tmp_video = project_dir / "video.tmp.mp4"
+        tmp_title = project_dir / "title.tmp.txt"
+        tmp_title.unlink(missing_ok=True)
         try:
+            # Escape '%' so yt-dlp does not treat literal '%' in paths as output template tokens.
+            safe_title_file = str(tmp_title).replace("%", "%%")
             # Invoke via sys.executable so direct .venv\Scripts\python.exe runs work without venv activation.
             run_cancellable(
                 [
                     sys.executable, "-m", "yt_dlp",
                     "-f", "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4]",
                     "--merge-output-format", "mp4",
+                    "--no-simulate",
+                    "--print-to-file", "%(title)s", safe_title_file,
                     "-o", str(tmp_video),
                     source,
                 ],
@@ -218,10 +307,20 @@ def download_media(
             )
             if not (tmp_video.exists() and tmp_video.stat().st_size > 0):
                 raise RuntimeError(f"yt-dlp did not produce a valid video file for '{source}'.")
+            fetched_title = _read_printed_title(tmp_title)
             os.replace(tmp_video, video_path)
         except BaseException:
             tmp_video.unlink(missing_ok=True)
             raise
+        finally:
+            tmp_title.unlink(missing_ok=True)
+
+    write_project_metadata(
+        project_dir,
+        source=source,
+        title=fetched_title,
+        source_type="youtube",
+    )
 
     if extract_audio and not _has_valid_audio(audio_path):
         _extract_audio(video_path, audio_path, progress_to_stderr=progress_to_stderr)

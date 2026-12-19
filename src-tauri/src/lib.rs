@@ -5,7 +5,8 @@ mod process;
 use tauri::Manager;
 
 use crate::commands::{
-    cancel_pipeline, check_environment, open_folder, pick_video_file, start_pipeline,
+    cancel_pipeline, check_environment, list_projects, open_folder, pick_video_file,
+    start_pipeline,
 };
 use crate::process::{resolve_repo_root, PipelineState};
 
@@ -23,6 +24,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             check_environment,
+            list_projects,
             pick_video_file,
             open_folder,
             start_pipeline,

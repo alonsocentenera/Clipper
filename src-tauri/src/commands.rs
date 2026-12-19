@@ -12,10 +12,11 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::models::{
     EnvironmentStatus, LogLevel, LogStream, PipelineEvent, PipelineLogEvent, PipelineOptions,
+    ProjectSummary,
 };
 use crate::process::{
     build_pipeline_args, enrich_render_event, format_powershell_command, normalize_explorer_path,
-    now_iso_timestamp, resolve_python_executable, resolve_repo_root, PipelineState,
+    now_iso_timestamp, resolve_python_executable, resolve_repo_root, scan_projects, PipelineState,
     StderrClassifier,
 };
 
@@ -512,6 +513,22 @@ pub fn start_pipeline(
     });
 
     Ok(())
+}
+
+#[tauri::command]
+pub fn list_projects(app: AppHandle) -> Vec<ProjectSummary> {
+    let projects_dir = resolve_repo_root().join("proyectos");
+    allow_asset_path(&app, &projects_dir, true);
+
+    let projects = scan_projects(&projects_dir);
+    for project in &projects {
+        allow_asset_path(&app, Path::new(&project.clips_dir), true);
+        for clip in &project.clips {
+            allow_asset_path(&app, Path::new(&clip.path), false);
+        }
+    }
+
+    projects
 }
 
 #[tauri::command]

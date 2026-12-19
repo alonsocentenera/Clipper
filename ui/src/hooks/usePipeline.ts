@@ -61,6 +61,7 @@ export function usePipeline() {
   const [elapsedMs, setElapsedMs] = useState(0);
   const [logs, setLogs] = useState<ConsoleLogEntry[]>([]);
   const [lastCommand, setLastCommand] = useState<string | null>(null);
+  const [completedRunCount, setCompletedRunCount] = useState(0);
 
   const startedAtRef = useRef<number | null>(null);
   const onlyRenderRef = useRef(false);
@@ -131,6 +132,7 @@ export function usePipeline() {
       if (stage === "done") {
         setIsRunning(false);
         setIsCancelling(false);
+        setCompletedRunCount((n) => n + 1);
         if (startedAtRef.current !== null) {
           setElapsedMs(Date.now() - startedAtRef.current);
         }
@@ -375,6 +377,7 @@ export function usePipeline() {
     elapsedMs,
     logs,
     lastCommand,
+    completedRunCount,
     start,
     cancel,
     clearError,

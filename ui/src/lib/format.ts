@@ -122,3 +122,16 @@ export function formatLogTimestamp(raw: string): string {
   const ss = String(parsed.getSeconds()).padStart(2, "0");
   return `${hh}:${mm}:${ss}`;
 }
+
+export function formatProjectDate(iso: string): string {
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) {
+    return iso;
+  }
+  const dd = String(parsed.getDate()).padStart(2, "0");
+  const mo = String(parsed.getMonth() + 1).padStart(2, "0");
+  const yyyy = parsed.getFullYear();
+  const hh = String(parsed.getHours()).padStart(2, "0");
+  const mm = String(parsed.getMinutes()).padStart(2, "0");
+  return `${dd}/${mo}/${yyyy} ${hh}:${mm}`;
+}

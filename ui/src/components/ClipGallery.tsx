@@ -7,17 +7,25 @@ interface ClipGalleryProps {
   clips: RenderedClip[];
   isRunning: boolean;
   onOpenClipFolder: (clipPath: string) => void;
+  hideHeader?: boolean;
 }
 
-export function ClipGallery({ clips, isRunning, onOpenClipFolder }: ClipGalleryProps) {
+export function ClipGallery({
+  clips,
+  isRunning,
+  onOpenClipFolder,
+  hideHeader = false,
+}: ClipGalleryProps) {
   return (
     <main className="gallery-pane">
-      <div className="gallery-header">
-        <div className="gallery-title-row">
-          <h2 className="gallery-title">Clips generados</h2>
-          <span className="count-pill">{clips.length}</span>
+      {!hideHeader && (
+        <div className="gallery-header">
+          <div className="gallery-title-row">
+            <h2 className="gallery-title">Clips generados</h2>
+            <span className="count-pill">{clips.length}</span>
+          </div>
         </div>
-      </div>
+      )}
 
       {clips.length === 0 ? (
         <div className="empty-state">

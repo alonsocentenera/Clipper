@@ -42,7 +42,24 @@ export interface RenderedClip {
   end: number;
   viralScore: number | null;
   topic: string | null;
+  payoff?: string | null;
   renderedAt: number;
+}
+
+export type ProjectSourceType = "youtube" | "local";
+
+export type StudioTab = "studio" | "library";
+
+export interface ProjectSummary {
+  id: string;
+  title: string;
+  sourceType: ProjectSourceType;
+  source: string | null;
+  projectDir: string;
+  clipsDir: string;
+  updatedAt: string;
+  clipCount: number;
+  clips: RenderedClip[];
 }
 
 export interface EnvironmentStatus {
