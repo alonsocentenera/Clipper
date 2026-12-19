@@ -1,7 +1,39 @@
+mod commands;
+mod models;
+mod process;
+
+use tauri::Manager;
+
+use crate::commands::{
+    cancel_pipeline, check_environment, open_folder, pick_video_file, start_pipeline,
+};
+use crate::process::{resolve_repo_root, PipelineState};
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .manage(PipelineState::default())
+        .setup(|app| {
+            let projects_dir = resolve_repo_root().join("proyectos");
+            let _ = app
+                .asset_protocol_scope()
+                .allow_directory(&projects_dir, true);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            check_environment,
+            pick_video_file,
+            open_folder,
+            start_pipeline,
+            cancel_pipeline,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let _ = app_handle.state::<PipelineState>().cancel_active();
+        }
+    });
 }
