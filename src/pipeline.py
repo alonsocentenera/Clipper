@@ -12,7 +12,7 @@ from typing import Any
 
 from src.analyze import analyze_transcript, is_clips_cache_valid
 from src.config import DEFAULT_LAYOUT, DEFAULT_MAX_CLIPS, DEFAULT_MIN_SCORE
-from src.download import download_media, is_download_cached
+from src.download import download_media, is_download_cached, write_project_metadata
 from src.process import terminate_active_processes
 from src.render import render_clip, subtitle_path
 from src.transcribe import is_transcript_cached, transcribe_audio
@@ -188,6 +188,7 @@ def run_pipeline(
             progress_to_stderr=json_progress,
             extract_audio=not only_render,
         )
+        write_project_metadata(project_dir, source=source)
         emit(
             "download",
             "completed",
@@ -333,6 +334,7 @@ def run_pipeline(
                 },
             )
         emit("render", "completed", 100, "Rendering completed")
+        write_project_metadata(project_dir, source=source)
 
         emit(
             "done",

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import re
 import shutil
 import sys
@@ -12,6 +13,7 @@ from src.download import (
     download_media,
     extract_video_id,
     is_download_cached,
+    write_project_metadata,
 )
 
 
@@ -457,3 +459,118 @@ class TestDownloadCacheDetection:
 
             src.write_bytes(b"version-2-modified")
             assert is_download_cached(str(src)) is False
+
+
+class TestProjectMetadata:
+    def test_local_ingestion_persists_project_json_with_stem_title(self, tmp_path: Path) -> None:
+        src = tmp_path / "Podcast Episodio 42.mp4"
+        src.write_bytes(b"fake-video")
+        projects_root = tmp_path / "proyectos"
+
+        with (
+            patch("src.download.PROJECTS_DIR", projects_root),
+            patch("src.download.run_cancellable", side_effect=_write_audio_side_effect()),
+        ):
+            project_dir, _, _ = download_media(str(src))
+
+        meta_path = project_dir / "project.json"
+        assert meta_path.is_file()
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        assert meta["id"] == project_dir.name
+        assert meta["title"] == "Podcast Episodio 42"
+        assert meta["source"] == str(src.resolve())
+        assert meta["source_type"] == "local"
+        assert meta["updated_at"].endswith("Z")
+
+    def test_youtube_download_persists_real_title_from_print_to_file(self, tmp_path: Path) -> None:
+        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        projects_root = tmp_path / "proyectos"
+
+        def side_effect(cmd, **kwargs):
+            if _is_ytdlp_cmd(cmd):
+                title_idx = cmd.index("--print-to-file") + 2
+                Path(cmd[title_idx]).write_text("Mi Vídeo Real de YouTube\n", encoding="utf-8")
+                out_idx = cmd.index("-o") + 1
+                Path(cmd[out_idx]).write_bytes(b"v" * 2048)
+            else:
+                Path(cmd[-1]).write_bytes(b"a" * 2048)
+            return MagicMock(returncode=0)
+
+        with (
+            patch("src.download.PROJECTS_DIR", projects_root),
+            patch("src.download.run_cancellable", side_effect=side_effect),
+        ):
+            project_dir, _, _ = download_media(url)
+
+        meta = json.loads((project_dir / "project.json").read_text(encoding="utf-8"))
+        assert meta["id"] == "dQw4w9WgXcQ"
+        assert meta["title"] == "Mi Vídeo Real de YouTube"
+        assert meta["source"] == url
+        assert meta["source_type"] == "youtube"
+        assert not (project_dir / "title.tmp.txt").exists()
+
+    def test_youtube_fallback_preserves_existing_title_on_cached_run(self, tmp_path: Path) -> None:
+        url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        projects_root = tmp_path / "proyectos"
+        project_dir = projects_root / "dQw4w9WgXcQ"
+        project_dir.mkdir(parents=True)
+        (project_dir / "video.mp4").write_bytes(b"v" * 2048)
+        (project_dir / "audio.m4a").write_bytes(b"a" * 2048)
+        (project_dir / "project.json").write_text(
+            json.dumps(
+                {
+                    "id": "dQw4w9WgXcQ",
+                    "title": "Título Guardado Original",
+                    "source": url,
+                    "source_type": "youtube",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with (
+            patch("src.download.PROJECTS_DIR", projects_root),
+            patch("src.download.run_cancellable") as mock_run,
+        ):
+            download_media(url, extract_audio=False)
+
+        mock_run.assert_not_called()
+        meta = json.loads((project_dir / "project.json").read_text(encoding="utf-8"))
+        assert meta["title"] == "Título Guardado Original"
+        assert meta["updated_at"] != "2026-01-01T00:00:00Z"
+
+    def test_write_project_metadata_creates_fallback_when_missing(self, tmp_path: Path) -> None:
+        project_dir = tmp_path / "proyectos" / "AbCdEf12345"
+        project_dir.mkdir(parents=True)
+
+        write_project_metadata(
+            project_dir,
+            source="https://youtu.be/AbCdEf12345",
+        )
+
+        meta = json.loads((project_dir / "project.json").read_text(encoding="utf-8"))
+        assert meta["id"] == "AbCdEf12345"
+        assert meta["title"] == "AbCdEf12345"
+        assert meta["source_type"] == "youtube"
+
+    def test_write_project_metadata_preserves_resolved_local_path_for_relative_source(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        src = tmp_path / "Clip Local.mp4"
+        src.write_bytes(b"fake-video")
+        monkeypatch.chdir(tmp_path)
+        project_dir = tmp_path / "proyectos" / _local_project_id(src)
+
+        write_project_metadata(
+            project_dir,
+            source=str(src.resolve()),
+            title=src.stem,
+            source_type="local",
+        )
+        write_project_metadata(project_dir, source="Clip Local.mp4")
+
+        meta = json.loads((project_dir / "project.json").read_text(encoding="utf-8"))
+        assert meta["source"] == str(src.resolve())
+        assert meta["title"] == "Clip Local"
+        assert meta["source_type"] == "local"

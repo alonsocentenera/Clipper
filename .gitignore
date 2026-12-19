@@ -27,3 +27,9 @@ assets/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Desktop GUI (Vite / Tauri)
+ui/node_modules/
+ui/dist/
+src-tauri/target/
+src-tauri/gen/

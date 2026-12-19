@@ -552,6 +552,24 @@ nvenc_cq: str = "19"                        # 0 = lossless, 51 = worst quality
 
 ---
 
+## Desktop GUI (Clipper Studio)
+
+Clipper includes a Tauri v2 + React desktop GUI (`ui/` + `src-tauri/`).
+
+```powershell
+# Start Clipper Studio in development mode (installs ui/ deps if missing)
+.\dev.ps1
+```
+
+To build the frontend bundle or check the Rust backend manually:
+
+```powershell
+npm --prefix ui run build
+cargo check --manifest-path src-tauri/Cargo.toml
+```
+
+---
+
 ## License
 
 Personal / internal use. Contact the author before redistributing.
