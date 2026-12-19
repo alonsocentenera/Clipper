@@ -57,10 +57,15 @@ export interface EnvironmentStatus {
 
 export type LogStream = "command" | "stdout" | "stderr" | "system";
 
+export type LogLevel = "info" | "warn" | "error";
+
 export interface PipelineLogEvent {
   timestamp: string;
   stream: LogStream;
+  level: LogLevel;
   text: string;
+  progressKey?: string;
+  isFfmpegDetail?: boolean;
 }
 
 export interface ConsoleLogEntry extends PipelineLogEvent {

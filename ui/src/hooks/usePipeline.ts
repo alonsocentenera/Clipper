@@ -67,15 +67,27 @@ export function usePipeline() {
   const logIdRef = useRef(0);
 
   const appendLog = useCallback((entry: PipelineLogEvent) => {
-    logIdRef.current += 1;
-    const item: ConsoleLogEntry = {
-      id: logIdRef.current,
-      ...entry,
-    };
     if (entry.stream === "command") {
       setLastCommand(entry.text);
     }
     setLogs((prev) => {
+      if (entry.progressKey && prev.length > 0) {
+        const last = prev[prev.length - 1];
+        if (last.progressKey === entry.progressKey) {
+          const updated = prev.slice(0, -1);
+          updated.push({
+            ...entry,
+            id: last.id,
+          });
+          return updated;
+        }
+      }
+
+      logIdRef.current += 1;
+      const item: ConsoleLogEntry = {
+        id: logIdRef.current,
+        ...entry,
+      };
       if (prev.length >= MAX_CONSOLE_LOGS) {
         return [...prev.slice(prev.length - MAX_CONSOLE_LOGS + 1), item];
       }
@@ -313,6 +325,7 @@ export function usePipeline() {
       appendLog({
         timestamp: new Date().toISOString(),
         stream: "stderr",
+        level: "error",
         text: msg,
       });
       setErrorMessage(msg);

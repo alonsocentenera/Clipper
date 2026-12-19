@@ -1213,6 +1213,20 @@ input[type="number"] {
   flex-shrink: 0;
 }
 
+.console-warn-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-dim);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
 .console-error-badge {
   display: inline-flex;
   align-items: center;
@@ -1239,16 +1253,24 @@ input[type="number"] {
   border-left: 1px solid var(--border-hairline);
 }
 
-.console-preview.stream-command {
+.console-preview.kind-command {
   color: var(--accent);
 }
 
-.console-preview.stream-stderr {
+.console-preview.kind-warn {
+  color: #fbbf24;
+}
+
+.console-preview.kind-error {
   color: #fca5a5;
 }
 
-.console-preview.stream-stdout {
+.console-preview.kind-info {
   color: var(--text-secondary);
+}
+
+.console-preview.kind-system {
+  color: var(--text-muted);
 }
 
 .console-bar-actions {
@@ -1263,6 +1285,16 @@ input[type="number"] {
   padding: 0 8px;
   font-size: 11px;
   gap: 5px;
+}
+
+.console-toggle-btn {
+  color: var(--text-muted);
+}
+
+.console-toggle-btn.active {
+  border-color: var(--accent-border);
+  background: var(--accent-dim);
+  color: var(--accent);
 }
 
 .console-action-btn.copied {
@@ -1370,21 +1402,31 @@ input[type="number"] {
   border-left: 2px solid transparent;
 }
 
-.console-line.stream-command {
+.console-line.kind-command {
   background: rgba(245, 158, 11, 0.06);
   border-left-color: var(--accent);
   color: #fde68a;
 }
 
-.console-line.stream-stdout {
-  color: var(--text-primary);
+.console-line.kind-info {
+  color: var(--text-secondary);
 }
 
-.console-line.stream-system {
+.console-line.kind-info.ffmpeg-detail {
+  color: #6b7385;
+}
+
+.console-line.kind-system {
   color: #8f97a8;
 }
 
-.console-line.stream-stderr {
+.console-line.kind-warn {
+  background: rgba(245, 158, 11, 0.08);
+  border-left-color: var(--accent);
+  color: #fcd34d;
+}
+
+.console-line.kind-error {
   background: rgba(239, 68, 68, 0.09);
   border-left-color: #ff4d2d;
   color: #fca5a5;
@@ -1400,7 +1442,7 @@ input[type="number"] {
   font-size: 9.5px;
   font-weight: 700;
   letter-spacing: 0.05em;
-  width: 30px;
+  width: 38px;
   text-align: center;
   border-radius: 3px;
   padding: 0 3px;
@@ -1415,9 +1457,9 @@ input[type="number"] {
   border: 1px solid var(--accent-border);
 }
 
-.console-tag.tag-stdout {
+.console-tag.tag-info {
   background: var(--bg-control);
-  color: var(--text-secondary);
+  color: var(--text-muted);
   border: 1px solid var(--border-hairline);
 }
 
@@ -1427,7 +1469,13 @@ input[type="number"] {
   border: 1px solid var(--border-hairline);
 }
 
-.console-tag.tag-stderr {
+.console-tag.tag-warn {
+  background: var(--accent-dim);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
+}
+
+.console-tag.tag-error {
   background: var(--danger-dim);
   color: #ff6b4a;
   border: 1px solid var(--danger-border);

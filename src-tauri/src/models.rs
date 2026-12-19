@@ -24,7 +24,7 @@ pub struct PipelineEvent {
     pub data: Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum LogStream {
     Command,
@@ -33,11 +33,25 @@ pub enum LogStream {
     System,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PipelineLogEvent {
     pub timestamp: String,
     pub stream: LogStream,
+    pub level: LogLevel,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_key: Option<String>,
+    #[serde(default)]
+    pub is_ffmpeg_detail: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

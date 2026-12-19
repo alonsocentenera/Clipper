@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::models::{PipelineEvent, PipelineOptions};
+use crate::models::{LogLevel, PipelineEvent, PipelineOptions};
 
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -322,6 +322,304 @@ pub fn now_iso_timestamp() -> String {
     format!("{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassifiedLogLine {
+    pub level: LogLevel,
+    pub progress_key: Option<&'static str>,
+    pub is_ffmpeg_detail: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct StderrClassifier {
+    in_traceback: bool,
+}
+
+impl StderrClassifier {
+    pub fn classify(&mut self, raw_line: &str) -> ClassifiedLogLine {
+        let trimmed = raw_line.trim();
+        let is_indented = raw_line.starts_with(' ') || raw_line.starts_with('\t');
+
+        if is_traceback_start(trimmed) {
+            self.in_traceback = true;
+            return ClassifiedLogLine {
+                level: LogLevel::Error,
+                progress_key: None,
+                is_ffmpeg_detail: false,
+            };
+        }
+
+        if self.in_traceback {
+            if is_indented {
+                return ClassifiedLogLine {
+                    level: LogLevel::Error,
+                    progress_key: None,
+                    is_ffmpeg_detail: false,
+                };
+            }
+            self.in_traceback = false;
+            if is_python_exception_line(trimmed) {
+                return ClassifiedLogLine {
+                    level: LogLevel::Error,
+                    progress_key: None,
+                    is_ffmpeg_detail: false,
+                };
+            }
+        }
+
+        if is_ffmpeg_boilerplate(trimmed) {
+            return ClassifiedLogLine {
+                level: LogLevel::Info,
+                progress_key: None,
+                is_ffmpeg_detail: true,
+            };
+        }
+
+        if let Some(key) = detect_progress_key(trimmed) {
+            return ClassifiedLogLine {
+                level: LogLevel::Info,
+                progress_key: Some(key),
+                is_ffmpeg_detail: false,
+            };
+        }
+
+        let level = classify_standalone_stderr(raw_line, trimmed, is_indented);
+        ClassifiedLogLine {
+            level,
+            progress_key: None,
+            is_ffmpeg_detail: false,
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn classify_stderr_line(raw_line: &str) -> ClassifiedLogLine {
+    let mut classifier = StderrClassifier::default();
+    classifier.classify(raw_line)
+}
+
+pub fn is_ffmpeg_boilerplate(trimmed: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "ffmpeg version ",
+        "built with ",
+        "configuration:",
+        "libavutil",
+        "libavcodec",
+        "libavformat",
+        "libavdevice",
+        "libavfilter",
+        "libswscale",
+        "libswresample",
+        "libpostproc",
+    ];
+    PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix))
+}
+
+pub fn detect_progress_key(trimmed: &str) -> Option<&'static str> {
+    if trimmed.starts_with("[download]") {
+        let is_status_note = trimmed.contains("Destination:")
+            || trimmed.contains("has already been downloaded")
+            || trimmed.contains("Resuming download");
+        if !is_status_note
+            && (trimmed.contains("% of ")
+                || (trimmed.contains('%')
+                    && (trimmed.contains("ETA")
+                        || trimmed.contains(" at ")
+                        || trimmed.contains(" in "))))
+        {
+            return Some("yt-dlp-download");
+        }
+        return None;
+    }
+
+    if trimmed.starts_with("frame=") && (trimmed.contains("fps=") || trimmed.contains("time=")) {
+        return Some("ffmpeg-video");
+    }
+
+    if (trimmed.starts_with("size=") || trimmed.starts_with("Lsize="))
+        && (trimmed.contains("time=") || trimmed.contains("bitrate="))
+    {
+        return Some("ffmpeg-audio");
+    }
+
+    None
+}
+
+fn is_traceback_start(trimmed: &str) -> bool {
+    trimmed.starts_with("Traceback (most recent call last):")
+        || trimmed.starts_with("During handling of the above exception,")
+        || trimmed.starts_with("The above exception was the direct cause of")
+}
+
+fn is_python_exception_line(trimmed: &str) -> bool {
+    let head = trimmed.split(':').next().unwrap_or("").trim();
+    if head.is_empty() || head.contains(char::is_whitespace) {
+        return false;
+    }
+    if !head
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        return false;
+    }
+    let last_segment = head.rsplit('.').next().unwrap_or(head);
+    matches!(
+        last_segment,
+        "KeyboardInterrupt" | "SystemExit" | "StopIteration" | "GeneratorExit" | "Exception"
+    ) || (last_segment.len() > "Error".len() && last_segment.ends_with("Error"))
+        || (last_segment.len() > "Exception".len() && last_segment.ends_with("Exception"))
+}
+
+fn is_python_warning_line(trimmed: &str) -> bool {
+    let head = trimmed.split(':').next().unwrap_or("").trim();
+    if head.is_empty() || head.contains(char::is_whitespace) {
+        return false;
+    }
+    let last_segment = head.rsplit('.').next().unwrap_or(head);
+    last_segment.ends_with("Warning")
+}
+
+fn is_known_info_prefix(trimmed: &str) -> bool {
+    const INFO_PREFIXES: &[&str] = &[
+        "[youtube]",
+        "[info]",
+        "[download]",
+        "[Merger]",
+        "[ExtractAudio]",
+        "[Fixup",
+        "[Metadata]",
+        "Deleting original file",
+        "Input #",
+        "Output #",
+        "Metadata:",
+        "Duration:",
+        "Stream ",
+        "Stream mapping:",
+        "Press [q]",
+        "Chapters:",
+        "Chapter #",
+        "Side data:",
+        "video:",
+    ];
+    INFO_PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn is_ffmpeg_metadata_entry(raw_line: &str, trimmed: &str, is_indented: bool) -> bool {
+    if !is_indented {
+        return false;
+    }
+    if trimmed.starts_with("File \"") {
+        return false;
+    }
+    if let Some((key, _)) = trimmed.split_once(':') {
+        let key_trimmed = key.trim();
+        if !key_trimmed.is_empty()
+            && !key_trimmed.eq_ignore_ascii_case("error")
+            && !key_trimmed.eq_ignore_ascii_case("warning")
+            && !is_python_exception_line(trimmed)
+            && raw_line.starts_with("    ")
+            && key_trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_bracketed_ffmpeg_line(trimmed: &str) -> Option<LogLevel> {
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let close_idx = trimmed.find(']')?;
+    let tag = &trimmed[1..close_idx];
+    let body = trimmed[close_idx + 1..].trim();
+
+    // Only treat FFmpeg component tags like "[mp4 @ 0x...]", "[Parsed_ass_2 @ ...]", "[out#0/mp4 @ ...]"
+    if !tag.contains(" @ ") && !tag.starts_with("Parsed_") && !tag.starts_with("out#") && !tag.starts_with("in#") {
+        return None;
+    }
+
+    let body_lower = body.to_ascii_lowercase();
+    if body_lower.starts_with("warning")
+        || body_lower.contains("warning:")
+        || body_lower.contains("deprecated")
+        || body_lower.contains("non-monotonous dts")
+        || body_lower.contains("past duration")
+        || body_lower.contains("frames duplicated")
+    {
+        return Some(LogLevel::Warn);
+    }
+
+    if body.starts_with("Error ")
+        || body.starts_with("ERROR:")
+        || body.starts_with("Invalid ")
+        || body_lower.contains("no such file")
+        || body_lower.contains("no such filter")
+        || body_lower.contains("conversion failed")
+        || body_lower.contains("failed")
+        || body_lower.contains("cannot ")
+        || body_lower.contains("could not ")
+        || body_lower.contains("unable to ")
+        || body_lower.contains("out of memory")
+        || body_lower.contains("permission denied")
+        || body_lower.contains("unrecognized option")
+        || body_lower.contains("unknown encoder")
+    {
+        return Some(LogLevel::Error);
+    }
+
+    Some(LogLevel::Info)
+}
+
+fn classify_standalone_stderr(raw_line: &str, trimmed: &str, is_indented: bool) -> LogLevel {
+    if trimmed.starts_with("WARNING:")
+        || trimmed.starts_with("Warning:")
+        || trimmed.contains("WARNING:")
+        || is_python_warning_line(trimmed)
+    {
+        return LogLevel::Warn;
+    }
+
+    if trimmed.starts_with("ERROR:")
+        || trimmed.starts_with("Error:")
+        || trimmed.starts_with("FATAL:")
+        || trimmed.starts_with("CRITICAL:")
+        || is_python_exception_line(trimmed)
+    {
+        return LogLevel::Error;
+    }
+
+    if let Some(level) = classify_bracketed_ffmpeg_line(trimmed) {
+        return level;
+    }
+
+    if is_known_info_prefix(trimmed) || is_ffmpeg_metadata_entry(raw_line, trimmed, is_indented) {
+        return LogLevel::Info;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.starts_with("Error ")
+        || trimmed.starts_with("Invalid ")
+        || lower.contains("conversion failed")
+        || lower.contains("no such file")
+        || lower.contains("permission denied")
+        || lower.contains("invalid data found")
+        || lower.contains("invalid argument")
+        || lower.contains("unrecognized option")
+        || lower.contains("unknown encoder")
+        || lower.contains("failed")
+    {
+        return LogLevel::Error;
+    }
+
+    if lower.starts_with("warning ") || lower.contains("deprecated pixel format") {
+        return LogLevel::Warn;
+    }
+
+    LogLevel::Info
+}
+
 pub fn kill_process_tree(pid: u32) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -579,5 +877,130 @@ mod tests {
         assert_eq!(&ts[13..14], ":");
         assert_eq!(&ts[16..17], ":");
         assert_eq!(&ts[19..20], ".");
+    }
+
+    #[test]
+    fn classifies_yt_dlp_info_warnings_and_errors() {
+        let info_lines = [
+            "[youtube] Extracting URL: https://youtube.com/watch?v=abc123",
+            "[info] abc123: Downloading 1 format(s): 137+140",
+            "[download] Destination: proyectos/abc123/video.mp4",
+            "[Merger] Merging formats into \"proyectos/abc123/video.mp4\"",
+            "Deleting original file proyectos/abc123/video.f137.mp4 (pass -k to keep)",
+        ];
+        for line in info_lines {
+            let result = classify_stderr_line(line);
+            assert_eq!(result.level, LogLevel::Info, "expected Info for: {line}");
+            assert_eq!(result.progress_key, None);
+            assert!(!result.is_ffmpeg_detail);
+        }
+
+        let progress = classify_stderr_line(
+            "[download]  14.1% of   45.23MiB at    8.12MiB/s ETA 00:04",
+        );
+        assert_eq!(progress.level, LogLevel::Info);
+        assert_eq!(progress.progress_key, Some("yt-dlp-download"));
+
+        let final_progress = classify_stderr_line(
+            "[download] 100% of   45.23MiB in 00:00:05 at 8.85MiB/s",
+        );
+        assert_eq!(final_progress.level, LogLevel::Info);
+        assert_eq!(final_progress.progress_key, Some("yt-dlp-download"));
+
+        let warning = classify_stderr_line(
+            "WARNING: [youtube] No supported JavaScript runtime could be found.",
+        );
+        assert_eq!(warning.level, LogLevel::Warn);
+
+        let err = classify_stderr_line("ERROR: [youtube] abc123: Video unavailable");
+        assert_eq!(err.level, LogLevel::Error);
+    }
+
+    #[test]
+    fn classifies_ffmpeg_boilerplate_progress_warnings_and_errors() {
+        let boilerplate = [
+            "ffmpeg version 7.1-essentials_build Copyright (c) 2000-2024 the FFmpeg developers",
+            "  built with gcc 14.2.0 (Rev1, Built by MSYS2 project)",
+            "  configuration: --enable-gpl --enable-nvenc",
+            "  libavutil      59. 39.100 / 59. 39.100",
+            "  libavcodec     61. 19.100 / 61. 19.100",
+            "  libswresample   5.  3.100 /  5.  3.100",
+        ];
+        for line in boilerplate {
+            let result = classify_stderr_line(line);
+            assert_eq!(result.level, LogLevel::Info, "expected Info for: {line}");
+            assert!(result.is_ffmpeg_detail, "expected ffmpeg detail for: {line}");
+        }
+
+        let info_lines = [
+            "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'video.mp4':",
+            "  Metadata:",
+            "    title           : My Error Story Failed Test",
+            "  Duration: 00:10:00.00, start: 0.000000, bitrate: 4500 kb/s",
+            "  Stream #0:0[0x1]: Video: h264 (High), yuv420p, 1920x1080",
+            "Stream mapping:",
+            "Press [q] to stop, [?] for help",
+            "[Parsed_ass_2 @ 0000021] Shaper: FriBidi 1.0.15",
+            "[mp4 @ 0000021] Starting second pass: moving the moov atom",
+            "[out#0/mp4 @ 0000021] video:17800KiB audio:480KiB muxing overhead: 0.83%",
+            "[aac @ 0000021] Qavg: 123.456",
+        ];
+        for line in info_lines {
+            let result = classify_stderr_line(line);
+            assert_eq!(result.level, LogLevel::Info, "expected Info for: {line}");
+            assert!(!result.is_ffmpeg_detail);
+        }
+
+        let video_prog = classify_stderr_line(
+            "frame= 1293 fps=512 q=23.0 size=   12288KiB time=00:00:21.55 bitrate=4670.3kbits/s speed=8.53x",
+        );
+        assert_eq!(video_prog.level, LogLevel::Info);
+        assert_eq!(video_prog.progress_key, Some("ffmpeg-video"));
+
+        let audio_prog = classify_stderr_line(
+            "size=    2048KiB time=00:02:10.00 bitrate= 128.0kbits/s speed=95.2x",
+        );
+        assert_eq!(audio_prog.level, LogLevel::Info);
+        assert_eq!(audio_prog.progress_key, Some("ffmpeg-audio"));
+
+        let warn = classify_stderr_line(
+            "[swscaler @ 0000021] deprecated pixel format used, make sure you did set range correctly",
+        );
+        assert_eq!(warn.level, LogLevel::Warn);
+
+        let err_lines = [
+            "Error opening input file missing.mp4.",
+            "missing.mp4: No such file or directory",
+            "Conversion failed!",
+            "[h264_nvenc @ 0000021] OpenEncodeSessionEx failed: out of memory (10)",
+            "Invalid data found when processing input",
+        ];
+        for line in err_lines {
+            let result = classify_stderr_line(line);
+            assert_eq!(result.level, LogLevel::Error, "expected Error for: {line}");
+        }
+    }
+
+    #[test]
+    fn classifies_multiline_python_traceback_and_exceptions() {
+        let mut classifier = StderrClassifier::default();
+        let traceback = [
+            "Traceback (most recent call last):",
+            "  File \"C:\\Clipper\\src\\pipeline.py\", line 421, in main",
+            "    run_pipeline(source=args.source)",
+            "  File \"C:\\Clipper\\src\\analyze.py\", line 182, in analyze_transcript",
+            "    response = ollama.chat(model=model, messages=messages)",
+            "    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^",
+            "ConnectionError: Failed to connect to Ollama at http://localhost:11434",
+        ];
+
+        for line in traceback {
+            let result = classifier.classify(line);
+            assert_eq!(result.level, LogLevel::Error, "expected Error for: {line}");
+        }
+
+        // Subsequent normal line after traceback ends should classify as Info again.
+        let after = classifier.classify("[download] Destination: clip.mp4");
+        assert_eq!(after.level, LogLevel::Info);
     }
 }

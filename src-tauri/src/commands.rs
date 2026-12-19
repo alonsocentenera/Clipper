@@ -10,20 +10,26 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::models::{EnvironmentStatus, LogStream, PipelineEvent, PipelineLogEvent, PipelineOptions};
+use crate::models::{
+    EnvironmentStatus, LogLevel, LogStream, PipelineEvent, PipelineLogEvent, PipelineOptions,
+};
 use crate::process::{
     build_pipeline_args, enrich_render_event, format_powershell_command, normalize_explorer_path,
     now_iso_timestamp, resolve_python_executable, resolve_repo_root, PipelineState,
+    StderrClassifier,
 };
 
 const OLLAMA_TAGS_URL: &str = "http://localhost:11434/api/tags";
 const MAX_STDERR_TAIL_LINES: usize = 50;
 
-fn emit_log(app: &AppHandle, stream: LogStream, text: impl Into<String>) {
+fn emit_log(app: &AppHandle, stream: LogStream, level: LogLevel, text: impl Into<String>) {
     let payload = PipelineLogEvent {
         timestamp: now_iso_timestamp(),
         stream,
+        level,
         text: text.into(),
+        progress_key: None,
+        is_ffmpeg_detail: false,
     };
     let _ = app.emit("pipeline-log", &payload);
 }
@@ -240,8 +246,8 @@ pub fn start_pipeline(
         Ok(child) => child,
         Err(err) => {
             let msg = format!("No se pudo iniciar el pipeline de Python: {err}");
-            emit_log(&app, LogStream::Command, command_line);
-            emit_log(&app, LogStream::Stderr, msg.clone());
+            emit_log(&app, LogStream::Command, LogLevel::Info, command_line);
+            emit_log(&app, LogStream::Stderr, LogLevel::Error, msg.clone());
             return Err(msg);
         }
     };
@@ -254,10 +260,11 @@ pub fn start_pipeline(
         return Err(err);
     }
 
-    emit_log(&app, LogStream::Command, command_line);
+    emit_log(&app, LogStream::Command, LogLevel::Info, command_line);
     emit_log(
         &app,
         LogStream::System,
+        LogLevel::Info,
         format!(
             "Proceso iniciado (PID {pid}) en {}",
             normalize_explorer_path(&repo_root)
@@ -271,25 +278,45 @@ pub fn start_pipeline(
         let stderr_app = app.clone();
         let stderr_handle = stderr.map(|pipe| {
             thread::spawn(move || {
+                let mut classifier = StderrClassifier::default();
                 let mut tail: VecDeque<String> = VecDeque::with_capacity(MAX_STDERR_TAIL_LINES);
+                let mut saw_error_line = false;
+
                 for line in BufReader::new(pipe).lines().map_while(Result::ok) {
                     for chunk in line.split('\r') {
                         if chunk.trim().is_empty() {
                             continue;
                         }
-                        emit_log(&stderr_app, LogStream::Stderr, chunk.to_string());
-                        if tail.len() >= MAX_STDERR_TAIL_LINES {
-                            tail.pop_front();
+                        let classified = classifier.classify(chunk);
+                        if classified.level == LogLevel::Error {
+                            saw_error_line = true;
                         }
-                        tail.push_back(chunk.trim().to_string());
+
+                        let payload = PipelineLogEvent {
+                            timestamp: now_iso_timestamp(),
+                            stream: LogStream::Stderr,
+                            level: classified.level,
+                            text: chunk.to_string(),
+                            progress_key: classified.progress_key.map(str::to_string),
+                            is_ffmpeg_detail: classified.is_ffmpeg_detail,
+                        };
+                        let _ = stderr_app.emit("pipeline-log", &payload);
+
+                        if !classified.is_ffmpeg_detail && classified.progress_key.is_none() {
+                            if tail.len() >= MAX_STDERR_TAIL_LINES {
+                                tail.pop_front();
+                            }
+                            tail.push_back(chunk.trim().to_string());
+                        }
                     }
                 }
-                tail
+                (tail, saw_error_line)
             })
         });
 
         let mut last_stage = "download".to_string();
         let mut saw_terminal = false;
+        let mut saw_json_error = false;
         let mut project_dir: Option<PathBuf> = None;
         let mut clips_meta: Vec<Value> = Vec::new();
         let mut clips_meta_loaded = false;
@@ -303,7 +330,7 @@ pub fn start_pipeline(
                 }
 
                 let Ok(mut event) = serde_json::from_str::<PipelineEvent>(trimmed) else {
-                    emit_log(&app, LogStream::Stdout, raw.to_string());
+                    emit_log(&app, LogStream::Stdout, LogLevel::Info, raw.to_string());
                     continue;
                 };
 
@@ -340,6 +367,7 @@ pub fn start_pipeline(
                 }
 
                 if event.status == "error" {
+                    saw_json_error = true;
                     let error_type = event
                         .data
                         .get("error")
@@ -348,12 +376,18 @@ pub fn start_pipeline(
                     emit_log(
                         &app,
                         LogStream::Stderr,
+                        LogLevel::Error,
                         format!("[{}] {}: {}", event.stage, error_type, event.message),
                     );
                     if let Some(tb) = event.data.get("traceback").and_then(Value::as_str) {
                         for tb_line in tb.lines() {
                             if !tb_line.trim().is_empty() {
-                                emit_log(&app, LogStream::Stderr, tb_line.to_string());
+                                emit_log(
+                                    &app,
+                                    LogStream::Stderr,
+                                    LogLevel::Error,
+                                    tb_line.to_string(),
+                                );
                             }
                         }
                     }
@@ -363,6 +397,7 @@ pub fn start_pipeline(
                     emit_log(
                         &app,
                         LogStream::System,
+                        LogLevel::Info,
                         format!("[{}] {}", event.stage, event.message),
                     );
                 }
@@ -376,36 +411,52 @@ pub fn start_pipeline(
         }
 
         let wait_status = child.wait();
-        let stderr_lines = stderr_handle
+        let (stderr_lines, saw_stderr_error) = stderr_handle
             .and_then(|h| h.join().ok())
-            .unwrap_or_default();
+            .unwrap_or_else(|| (VecDeque::new(), false));
 
         let state = app.state::<PipelineState>();
         let was_cancelled = state.is_cancel_requested();
         state.clear_if_matching(run_id);
 
         if was_cancelled {
-            emit_log(&app, LogStream::System, "Proceso cancelado por el usuario.");
+            emit_log(
+                &app,
+                LogStream::System,
+                LogLevel::Info,
+                "Proceso cancelado por el usuario.",
+            );
         } else {
             match &wait_status {
                 Ok(status) if status.success() => {
                     emit_log(
                         &app,
                         LogStream::System,
+                        LogLevel::Info,
                         "Proceso finalizado correctamente (código 0).",
                     );
                 }
                 Ok(status) => {
+                    if !saw_stderr_error && !saw_json_error && !stderr_lines.is_empty() {
+                        for line in stderr_lines.iter().rev().take(8).rev() {
+                            emit_log(&app, LogStream::Stderr, LogLevel::Error, line.clone());
+                        }
+                    }
                     emit_log(
                         &app,
                         LogStream::Stderr,
-                        format!("El proceso terminó con código de salida {:?}.", status.code()),
+                        LogLevel::Error,
+                        format!(
+                            "El proceso terminó con código de salida {:?}.",
+                            status.code()
+                        ),
                     );
                 }
                 Err(err) => {
                     emit_log(
                         &app,
                         LogStream::Stderr,
+                        LogLevel::Error,
                         format!("Error esperando el proceso: {err}"),
                     );
                 }
