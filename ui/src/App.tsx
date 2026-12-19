@@ -1,3 +1,149 @@
+import { useCallback, useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { AlertCircle, X } from "lucide-react";
+import { ClipGallery } from "./components/ClipGallery";
+import { ControlRail } from "./components/ControlRail";
+import { StageStepper } from "./components/StageStepper";
+import { TopBar } from "./components/TopBar";
+import { usePipeline } from "./hooks/usePipeline";
+import { isTauriRuntime, joinPath } from "./lib/format";
+import type { EnvironmentStatus } from "./types/pipeline";
+
 export default function App() {
-  return <div>Clipper Studio</div>;
+  const [env, setEnv] = useState<EnvironmentStatus | null>(null);
+  const [checkingEnv, setCheckingEnv] = useState(false);
+  const [uiNotice, setUiNotice] = useState<string | null>(null);
+
+  const pipeline = usePipeline();
+
+  const refreshEnvironment = useCallback(async () => {
+    if (!isTauriRuntime()) {
+      setEnv({
+        pythonAvailable: false,
+        pythonPath: null,
+        pythonVersion: null,
+        ollamaReachable: false,
+        ollamaModels: [],
+        projectRoot: "",
+        error: "Vista previa fuera de Tauri",
+      });
+      return;
+    }
+
+    setCheckingEnv(true);
+    try {
+      const status = await invoke<EnvironmentStatus>("check_environment");
+      setEnv(status);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setUiNotice(`No se pudo verificar el entorno: ${msg}`);
+    } finally {
+      setCheckingEnv(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshEnvironment();
+  }, [refreshEnvironment]);
+
+  const handlePickFile = useCallback(async (): Promise<string | null> => {
+    if (!isTauriRuntime()) {
+      setUiNotice("El selector de archivos nativo solo funciona en la app de escritorio Tauri.");
+      return null;
+    }
+    try {
+      return await invoke<string | null>("pick_video_file");
+    } catch (err) {
+      const msg = typeof err === "string" ? err : err instanceof Error ? err.message : String(err);
+      setUiNotice(msg);
+      return null;
+    }
+  }, []);
+
+  const handleOpenFolder = useCallback(async (path: string) => {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    try {
+      await invoke("open_folder", { path });
+    } catch (err) {
+      const msg = typeof err === "string" ? err : err instanceof Error ? err.message : String(err);
+      setUiNotice(msg);
+    }
+  }, []);
+
+  const handleOpenProjectClipsFolder = useCallback(() => {
+    if (!pipeline.projectDir) {
+      return;
+    }
+    void handleOpenFolder(joinPath(pipeline.projectDir, "clips"));
+  }, [pipeline.projectDir, handleOpenFolder]);
+
+  const activeError = uiNotice ?? pipeline.errorMessage;
+  const showCancelled = !activeError && pipeline.wasCancelled;
+
+  return (
+    <div className="studio-shell">
+      <TopBar
+        env={env}
+        checkingEnv={checkingEnv}
+        onRefreshEnv={() => void refreshEnvironment()}
+      />
+
+      <div className="workstation">
+        <ControlRail
+          isRunning={pipeline.isRunning}
+          isCancelling={pipeline.isCancelling}
+          onStart={(opts) => {
+            setUiNotice(null);
+            void pipeline.start(opts);
+          }}
+          onCancel={() => void pipeline.cancel()}
+          onPickFile={handlePickFile}
+        />
+
+        <div className="workspace">
+          <StageStepper
+            stages={pipeline.stages}
+            overallPercent={pipeline.overallPercent}
+            statusMessage={pipeline.statusMessage}
+            isRunning={pipeline.isRunning}
+            elapsedMs={pipeline.elapsedMs}
+            projectDir={pipeline.projectDir}
+            hasError={Boolean(pipeline.errorMessage)}
+            onOpenProjectFolder={handleOpenProjectClipsFolder}
+          />
+
+          {(activeError || showCancelled) && (
+            <div className={`notice-strip ${showCancelled ? "warn" : ""}`} role="alert">
+              <div className="notice-content">
+                <AlertCircle size={14} />
+                <span className="notice-text">
+                  {activeError ?? "Ejecución cancelada. Los procesos secundarios han sido terminados."}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="input-clear-btn"
+                style={{ position: "static" }}
+                onClick={() => {
+                  setUiNotice(null);
+                  pipeline.clearError();
+                }}
+                aria-label="Cerrar aviso"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
+
+          <ClipGallery
+            clips={pipeline.clips}
+            isRunning={pipeline.isRunning}
+            onOpenClipFolder={(path) => void handleOpenFolder(path)}
+          />
+        </div>
+      </div>
+    </div>
+  );
 }
